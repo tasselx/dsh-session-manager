@@ -28,8 +28,9 @@ import type { SessionId as WireSessionId } from '@deepseek-ai/dsh-api-remotes/cl
 import type { WorkspaceView } from '@deepseek-ai/dsh-api-remotes/client'
 import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
 import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
-import { createElement, Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactElement } from 'react'
+import { createElement, Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ChangeEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactElement } from 'react'
 import { createPortal } from 'react-dom'
+import { allSelected, filterSessions, hiddenRows, isFoldable, selectableIds, selectedAmong, toggleAllSelected, windowRows } from './session-filter.ts'
 import {
   COMPACTION_THRESHOLD_ROUTE,
   DELETE_ROUTE,
@@ -816,7 +817,267 @@ const STYLE = `
   border-radius: 6px;
   padding: 3px 7px;
 }
+/* --- search + per-workspace fold ----------------------------------------- */
+.dsh-delete-session__search {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  height: 30px;
+  margin: 2px 0 6px;
+  padding: 0 10px;
+  border: 1px solid var(--dsw-alias-line-border, rgba(127, 127, 127, .18));
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary, #0f1115);
+  font: inherit;
+  font-size: 12px;
+}
+.dsh-delete-session__search::placeholder {
+  color: var(--dsw-alias-label-tertiary, #9ca3af);
+}
+.dsh-delete-session__search:focus {
+  outline: none;
+  border-color: var(--dsw-alias-state-info-border, #4d6bfe);
+}
+.dsh-delete-session__group-label--foldable {
+  cursor: pointer;
+}
+.dsh-delete-session__group-chevron {
+  flex: none;
+  width: 12px;
+  font-size: 10px;
+  color: var(--dsw-alias-label-tertiary, #9ca3af);
+}
+.dsh-delete-session__fold-more {
+  margin: 4px 0 0 26px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-state-info-border, #4d6bfe);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.dsh-delete-session__fold-more:hover {
+  text-decoration: underline;
+}
+/* --- action bar: the row's buttons live in one wrap-able column ---------- */
+.dsh-delete-session__row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.dsh-delete-session__more-trigger {
+  min-width: 34px;
+}
+/* --- header utilities: icon-only once the official bar needs the room ----- */
+[data-dsh-header-button].dsh-header-utility--compact,
+[data-dsh-delete-current].dsh-header-utility--compact {
+  /* The base rule keeps a 111px min-width for the labelled pill; the icon
+     variant must override it, otherwise the "small" button is still a pill. */
+  flex: none;
+  width: 32px;
+  min-width: 32px;
+  max-width: 32px;
+  height: 32px;
+  padding: 0;
+  gap: 0;
+  justify-content: center;
+  border-radius: 50%;
+}
+[data-dsh-header-button].dsh-header-utility--compact > svg,
+[data-dsh-delete-current].dsh-header-utility--compact > svg {
+  width: 15px;
+  height: 15px;
+}
+/* --- phones: one column per row, actions on their own line -------------- */
+@media (max-width: 720px) {
+  .dsh-delete-session__header {
+    flex-wrap: wrap;
+  }
+  .dsh-delete-session__batch {
+    flex-wrap: wrap;
+  }
+  .dsh-delete-session__row {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .dsh-delete-session__row-main {
+    flex: 1 1 100%;
+  }
+  .dsh-delete-session__row-actions {
+    flex: 1 1 100%;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+  .dsh-row-action {
+    min-height: 30px;
+  }
+  .dsh-delete-session__more-menu {
+    position: fixed;
+  }
+}
 `
+
+/** localStorage key for the workspaces the viewer opened past the fold. */
+const EXPANDED_KEY = 'dsh.session-expanded.v1'
+/** Shared empty set: `null` (never chose) and `empty` (opened nothing) differ. */
+const EMPTY_IDS: ReadonlySet<string> = new Set()
+/** Below this width rows compact their actions and the header buttons shrink. */
+const COMPACT_QUERY = '(max-width: 720px)'
+
+/** One row action; the compact bar keeps the first and folds the rest away. */
+interface RowActionItem {
+  readonly key: string
+  readonly label: string
+  readonly title?: string
+  readonly disabled?: boolean
+  readonly danger?: boolean
+  readonly onClick: () => void
+}
+
+/**
+ * True while the viewport matches `query`. A JS breakpoint is needed where the
+ * element count itself changes (CSS cannot move buttons into a popover).
+ */
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState<boolean>(
+    () => typeof window !== 'undefined' && window.matchMedia(query).matches,
+  )
+  useEffect(() => {
+    const media = window.matchMedia(query)
+    const update = (): void => setMatches(media.matches)
+    update()
+    media.addEventListener('change', update)
+    return () => media.removeEventListener('change', update)
+  }, [query])
+  return matches
+}
+
+/**
+ * The viewer's explicit "opened this workspace" set, or null when they never
+ * chose — that null is what enables the automatic fold.
+ */
+function loadExpanded(): Set<string> | null {
+  try {
+    const raw = window.localStorage.getItem(EXPANDED_KEY)
+    if (raw === null) return null
+    const parsed = JSON.parse(raw) as { ids?: unknown }
+    return new Set(
+      Array.isArray(parsed.ids)
+        ? parsed.ids.filter((id): id is string => typeof id === 'string')
+        : [],
+    )
+  } catch {
+    return null
+  }
+}
+
+/** Persist which workspaces the viewer opened (best effort). */
+function saveExpanded(ids: ReadonlySet<string>): void {
+  try {
+    window.localStorage.setItem(EXPANDED_KEY, JSON.stringify({ ids: [...ids] }))
+  } catch {
+    // Storage unavailable: the choice still applies until the panel closes.
+  }
+}
+
+/**
+ * One session row's action bar.
+ *
+ * Wide viewports render every action as its own button, exactly as before.
+ * Below 720px only the first action and a "more" trigger remain, and the rest
+ * move into a viewport-positioned popover — six buttons in a row overflow a
+ * phone screen, which is what cut the trailing actions off.
+ *
+ * @param props.items - actions in display order (first = primary).
+ * @param props.strings - locale copy used for the trigger's label.
+ */
+function RowActions({ items, strings, compact }: { items: readonly RowActionItem[]; strings: ReturnType<typeof stringsOf>; compact: boolean }): ReactElement {
+  const [open, setOpen] = useState(false)
+  const [anchor, setAnchor] = useState<{ top: number; right: number } | null>(null)
+  const wrapRef = useRef<HTMLSpanElement | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const close = (event: Event): void => {
+      if (event.target instanceof Node && wrapRef.current?.contains(event.target) === true) return
+      setOpen(false)
+    }
+    document.addEventListener('pointerdown', close)
+    window.addEventListener('scroll', close, true)
+    window.addEventListener('resize', close)
+    return () => {
+      document.removeEventListener('pointerdown', close)
+      window.removeEventListener('scroll', close, true)
+      window.removeEventListener('resize', close)
+    }
+  }, [open])
+
+  const button = (item: RowActionItem): ReactElement => createElement(Button, {
+    className: 'dsh-row-action' + (item.danger === true ? ' dsh-row-action--danger' : ''),
+    variant: 'outline',
+    size: 'sm',
+    disabled: item.disabled,
+    title: item.title ?? item.label,
+    onClick: item.onClick,
+    children: item.label,
+  })
+
+  if (!compact) {
+    return createElement('div', { className: 'dsh-delete-session__row-actions' },
+      ...items.map((item) => createElement(Fragment, { key: item.key }, button(item))),
+    )
+  }
+  const first = items[0]
+  if (first === undefined) return createElement('div', { className: 'dsh-delete-session__row-actions' })
+  const rest = items.slice(1)
+  return createElement('div', { className: 'dsh-delete-session__row-actions' },
+    createElement(Fragment, { key: first.key }, button(first)),
+    rest.length === 0 ? null : createElement('span', {
+      key: 'more',
+      className: 'dsh-delete-session__more-wrap',
+      ref: (node: HTMLSpanElement | null) => { wrapRef.current = node },
+    },
+      createElement(Button, {
+        className: 'dsh-row-action dsh-delete-session__more-trigger',
+        variant: 'outline',
+        size: 'sm',
+        title: strings.more,
+        onClick: (event: ReactMouseEvent<HTMLButtonElement>) => {
+          if (open) {
+            setOpen(false)
+            return
+          }
+          // The settings page scrolls inside a clipped container, so the menu
+          // is positioned against the viewport rather than the button.
+          const rect = event.currentTarget.getBoundingClientRect()
+          setAnchor({
+            top: Math.round(rect.bottom + 4),
+            right: Math.round(Math.max(8, window.innerWidth - rect.right)),
+          })
+          setOpen(true)
+        },
+        children: `${strings.more} ⋯`,
+      }),
+      open && anchor !== null ? createElement('div', {
+        className: 'dsh-delete-session__more-menu',
+        style: { position: 'fixed', top: `${anchor.top}px`, right: `${anchor.right}px` },
+      }, ...rest.map((item) => createElement('button', {
+        key: item.key,
+        type: 'button',
+        className: 'dsh-delete-session__more-item' + (item.danger === true ? ' dsh-delete-session__more-item--danger' : ''),
+        disabled: item.disabled,
+        onClick: () => {
+          setOpen(false)
+          item.onClick()
+        },
+      }, item.label))) : null,
+    ),
+  )
+}
 
 interface SessionManagerProps {
   useSessions: SnapshotSelectorHook<SessionListState>
@@ -920,6 +1181,7 @@ function stringsOf() {
     ? {
         title: '会话管理',
         count: (used: number) => `${used} 个会话`,
+        countFiltered: (matched: number, total: number) => `匹配 ${matched} / 共 ${total} 个会话`,
         current: '当前会话',
         delete: '删除',
         deleting: '删除中…',
@@ -946,6 +1208,11 @@ function stringsOf() {
         purgeFailed: '彻底删除会话「{title}」失败',
         expand: '展开',
         collapse: '收起',
+        foldHintOpen: '已展开，点击折叠',
+        foldHintClosed: '已折叠，点击展开',
+        foldMore: (count: number) => `展开其余 ${count} 条`,
+        searchPlaceholder: '搜索会话（标题 / 路径 / ID）',
+        searchEmpty: '没有匹配的会话。',
         empty: '没有可管理的会话。',
         noCwd: '(未知工作目录)',
         continue: '继续会话',
@@ -1012,6 +1279,7 @@ function stringsOf() {
     : {
         title: 'Session Manager',
         count: (used: number) => `${used} sessions`,
+        countFiltered: (matched: number, total: number) => `${matched} of ${total} sessions`,
         current: 'current session',
         delete: 'Delete',
         deleting: 'Deleting…',
@@ -1038,6 +1306,11 @@ function stringsOf() {
         purgeFailed: 'Failed to permanently delete session "{title}"',
         expand: 'Expand',
         collapse: 'Collapse',
+        foldHintOpen: 'Expanded — click to fold',
+        foldHintClosed: 'Folded — click to expand',
+        foldMore: (count: number) => `Show the remaining ${count} sessions`,
+        searchPlaceholder: 'Search sessions (title / path / id)',
+        searchEmpty: 'No matching sessions.',
         empty: 'No manageable sessions.',
         noCwd: '(unknown working directory)',
         continue: 'Continue session',
@@ -1106,6 +1379,8 @@ function stringsOf() {
 function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceActions, close }: SessionManagerProps): ReactElement {
   const list = useSessions((state) => state)
   const workspaces = useWorkspaces((state) => state)
+  // One matchMedia listener for the list; every row reuses the verdict.
+  const compact = useMediaQuery(COMPACT_QUERY)
   const [removed, setRemoved] = useState<ReadonlySet<string>>(() => loadRemoved())
   const [archivedOpen, setArchivedOpen] = useState(false)
   const [trashOpen, setTrashOpen] = useState(false)
@@ -1118,6 +1393,13 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
   const [stats, setStats] = useState<StatsState | null>(null)
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(new Set())
   const unread = useUnread()
+  // Search needle and the workspaces the viewer opened past the fold
+  // (null = never chose, which is what lets the automatic fold apply).
+  const [query, setQuery] = useState('')
+  const [expandedChoice, setExpandedChoice] = useState<ReadonlySet<string> | null>(() => loadExpanded())
+  // Pointer origin of the pressed workspace label: a press becomes a drag only
+  // after it moves, so a plain tap can open/fold the group instead.
+  const dragStartRef = useRef<{ x: number; y: number; workspaceId: string } | null>(null)
   const [newestFirst, setNewestFirst] = useState(true)
   const [dragWorkspaceId, setDragWorkspaceId] = useState<string | null>(null)
   // Drop slot: 'before:<id>' inserts before that workspace, 'end' appends.
@@ -1170,15 +1452,48 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
   // (updatedAt), newest first by default, toggled by the header sort button.
   const sortActive = (rows: SessionSummary[]): SessionSummary[] =>
     [...rows].sort((a, b) => (newestFirst ? b.updatedAt - a.updatedAt : a.updatedAt - b.updatedAt))
-  const activeGroups: { workspaceId: string; title: string; rows: SessionSummary[] }[] = []
-  for (const view of workspaces.items) {
-    const rows = sortActive(activeRows.filter((session) => view.sessionIds.includes(session.id)))
-    if (rows.length > 0) activeGroups.push({ workspaceId: view.workspaceId, title: view.title || view.path, rows })
+  const searchActive = query.trim() !== ''
+  const matchedRows = filterSessions(activeRows, query, (session) => ({
+    title: session.displayTitle,
+    cwd: session.cwd,
+    id: session.id,
+  }))
+
+  /** Build the workspace buckets over one row set, in workspace order. */
+  const buildGroups = (rows: SessionSummary[]): { workspaceId: string; title: string; rows: SessionSummary[] }[] => {
+    const groups: { workspaceId: string; title: string; rows: SessionSummary[] }[] = []
+    for (const view of workspaces.items) {
+      const scoped = sortActive(rows.filter((session) => view.sessionIds.includes(session.id)))
+      if (scoped.length > 0) groups.push({ workspaceId: view.workspaceId, title: view.title || view.path, rows: scoped })
+    }
+    const ungrouped = sortActive(rows.filter((session) =>
+      !workspaces.items.some((view) => view.sessionIds.includes(session.id))))
+    if (ungrouped.length > 0) groups.push({ workspaceId: '__ungrouped__', title: strings.ungrouped, rows: ungrouped })
+    return groups
   }
-  const ungroupedActive = sortActive(activeRows.filter((session) =>
-    !workspaces.items.some((view) => view.sessionIds.includes(session.id))))
-  if (ungroupedActive.length > 0) activeGroups.push({ workspaceId: '__ungrouped__', title: strings.ungrouped, rows: ungroupedActive })
+  const activeGroups = buildGroups(matchedRows)
   groupsRef.current = activeGroups
+
+  // A workspace folds when it holds more sessions than the threshold; opening
+  // it once is remembered. Searching always shows every match.
+  const openedGroups = expandedChoice ?? EMPTY_IDS
+  const isOpened = (workspaceId: string): boolean => searchActive || openedGroups.has(workspaceId)
+  const toggleGroup = (workspaceId: string): void => {
+    const next = new Set(openedGroups)
+    if (next.has(workspaceId)) next.delete(workspaceId)
+    else next.add(workspaceId)
+    setExpandedChoice(next)
+    saveExpanded(next)
+  }
+
+  // One derivation of "what a batch action may touch": the rows this render
+  // actually shows (fold state applied, so a folded row is not silently
+  // deleted) minus running / current sessions. The select-all checkbox, the
+  // selected count, the confirmation text and the delete request all read
+  // this set, so they cannot disagree.
+  const isBlockedRow = (session: SessionSummary): boolean =>
+    session.running || session.id === currentSessionId(list)
+  const batchSelectable = selectableIds(activeGroups, isOpened, isBlockedRow, (session) => session.id)
 
   // Custom pointer-based drag & drop (HTML5 DnD drops were unreliable here).
   // The judge zone is the LABEL itself: its upper half inserts before the
@@ -1249,31 +1564,48 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
     group: { workspaceId: string; title: string; rows: SessionSummary[] },
     index: number,
   ): ReactElement => {
-    const draggable = group.workspaceId !== '__ungrouped__'
-    const workspaceSelectable = group.rows.filter((session) => !session.running && session.id !== currentSessionId(list))
-    const workspaceAllSelected = workspaceSelectable.length > 0 && workspaceSelectable.every((session) => selectedIds.has(session.id))
-    const workspaceSomeSelected = workspaceSelectable.some((session) => selectedIds.has(session.id))
+    // Reordering is disabled while filtering: the drop judge reads the visible
+    // group order, which a filter no longer reflects.
+    const draggable = group.workspaceId !== '__ungrouped__' && !searchActive
+    const foldable = isFoldable(group.rows.length)
+    const opened = isOpened(group.workspaceId)
+    // Only rows this workspace actually renders: a folded-away session must
+    // not be selected by its workspace's "select all".
+    const workspaceSelectable = selectableIds([group], isOpened, isBlockedRow, (session) => session.id)
+    const workspaceAllSelected = allSelected(workspaceSelectable, selectedIds)
+    const workspaceSomeSelected = [...workspaceSelectable].some((id) => selectedIds.has(id))
     return createElement('div', {
-      className: 'dsh-delete-session__group-label' + (draggable ? ' dsh-delete-session__group-label--drag' : ''),
+      className: 'dsh-delete-session__group-label'
+        + (foldable ? ' dsh-delete-session__group-label--foldable' : '')
+        + (draggable ? ' dsh-delete-session__group-label--drag' : ''),
       'data-drag-workspace': group.workspaceId,
       'data-dragging': dragWorkspaceId === group.workspaceId || undefined,
       'data-drop-swap': dropSlot === `swap:${group.workspaceId}` || undefined,
-      title: draggable ? strings.workspaceDragHint : undefined,
-      onPointerDown: draggable ? (e: PointerEvent) => {
+      title: [draggable ? strings.workspaceDragHint : '', foldable ? (opened ? strings.foldHintOpen : strings.foldHintClosed) : '']
+        .filter((part) => part !== '')
+        .join(' · ') || undefined,
+      onPointerDown: (e: PointerEvent) => {
         if (e.button !== 0) return
-        e.preventDefault()
-        setDragWorkspaceId(group.workspaceId)
-        dropSlotRef.current = null
-        setDropSlot(null)
-        const el = e.currentTarget as HTMLElement
-        try {
-          el.setPointerCapture(e.pointerId)
-        } catch {
-          // Capture is best-effort; moves still arrive while over the element.
+        // Drag begins only once the pointer travels (see onPointerMove), so a
+        // tap stays available for opening/folding the workspace.
+        dragStartRef.current = { x: e.clientX, y: e.clientY, workspaceId: group.workspaceId }
+      },
+      onPointerMove: (e: PointerEvent) => {
+        const start = dragStartRef.current
+        if (start === null || start.workspaceId !== group.workspaceId) return
+        if (dragWorkspaceId === null) {
+          // Below the threshold this is still a tap (open/fold), not a reorder.
+          if (!draggable) return
+          if (Math.hypot(e.clientX - start.x, e.clientY - start.y) < 4) return
+          setDragWorkspaceId(group.workspaceId)
+          dropSlotRef.current = null
+          setDropSlot(null)
+          try {
+            ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+          } catch {
+            // Capture is best-effort; moves still arrive while over the element.
+          }
         }
-      } : undefined,
-      onPointerMove: draggable ? (e: PointerEvent) => {
-        if (dragWorkspaceId === null) return
         // Fuzzy judge: map the pointer Y to the nearest workspace label inside
         // this panel. Anywhere below a label (its sessions, the gap) counts as
         // that label's "after"; the upper half of the label itself is "before".
@@ -1311,22 +1643,33 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
         }
         dropSlotRef.current = slot
         setDropSlot(slot)
-      } : undefined,
-      onPointerUp: draggable ? (e: PointerEvent) => {
-        if (dragWorkspaceId === null) return
+      },
+      onPointerUp: (e: PointerEvent) => {
+        const start = dragStartRef.current
+        dragStartRef.current = null
+        if (dragWorkspaceId === null) {
+          // A press that never moved: open or fold this workspace.
+          if (foldable
+            && start !== null && start.workspaceId === group.workspaceId
+            && Math.hypot(e.clientX - start.x, e.clientY - start.y) < 4) {
+            toggleGroup(group.workspaceId)
+          }
+          return
+        }
         try {
           ;(e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId)
         } catch {
           // Noop when capture was never granted.
         }
         void handleWorkspaceDrop(dropSlotRef.current)
-      } : undefined,
+      },
+      onPointerCancel: () => { dragStartRef.current = null },
       children: [
         createElement('input', {
           type: 'checkbox',
           className: 'dsh-delete-session__checkbox dsh-delete-session__workspace-checkbox',
           checked: workspaceAllSelected,
-          disabled: workspaceSelectable.length === 0,
+          disabled: workspaceSelectable.size === 0,
           title: strings.selectWorkspace,
           'aria-label': strings.selectWorkspace,
           ref: (el: HTMLInputElement | null) => {
@@ -1341,6 +1684,12 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
             void toggleSelectWorkspace(group)
           },
         }),
+        foldable
+          ? createElement('span', {
+              className: 'dsh-delete-session__group-chevron',
+              'aria-hidden': 'true',
+            }, opened ? '▾' : '▸')
+          : createElement('span', { className: 'dsh-delete-session__group-chevron', 'aria-hidden': 'true' }, ''),
         createElement('span', { className: 'dsh-delete-session__group-label-text' }, `${group.title} (${group.rows.length})`),
         draggable ? createElement('span', { className: 'dsh-delete-session__group-actions' },
           createElement(Button, {
@@ -1384,6 +1733,9 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
   // The group block is pure presentation; the thin line hugs the group edge.
   const renderWorkspaceGroup = (group: { workspaceId: string; title: string; rows: SessionSummary[] }, index: number): ReactElement => {
     const next = index + 1 < activeGroups.length ? activeGroups[index + 1] : null
+    const opened = isOpened(group.workspaceId)
+    const shown = windowRows(group.rows, opened)
+    const hidden = hiddenRows(group.rows.length, opened)
     return createElement('div', {
       key: group.workspaceId,
       className: 'dsh-delete-session__group',
@@ -1393,8 +1745,15 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
     },
       renderWorkspaceLabel(group, index),
       createElement('ul', { className: 'dsh-delete-session__list' },
-        ...group.rows.map((session) => renderRow(session, false)),
+        ...shown.map((session) => renderRow(session, false)),
       ),
+      hidden > 0
+        ? createElement('button', {
+            type: 'button',
+            className: 'dsh-delete-session__fold-more',
+            onClick: () => toggleGroup(group.workspaceId),
+          }, strings.foldMore(hidden))
+        : null,
     )
   }
 
@@ -1446,33 +1805,21 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
   }, [])
 
   const toggleSelectAll = useCallback((): void => {
-    setSelectedIds((previous) => {
-      const next = new Set(previous)
-      const selectable = activeRows.filter((session) => !session.running && session.id !== currentSessionId(list))
-      const allSelected = selectable.length > 0 && selectable.every((session) => next.has(session.id))
-      for (const session of selectable) {
-        if (allSelected) next.delete(session.id)
-        else next.add(session.id)
-      }
-      return next
-    })
-  }, [activeRows, currentSessionId(list)])
+    // Toggles exactly the rows batchSelectable names — the same set the count,
+    // the confirmation and the delete request use.
+    setSelectedIds((previous) => toggleAllSelected(previous, batchSelectable))
+  }, [batchSelectable])
 
   const toggleSelectWorkspace = useCallback((group: { workspaceId: string; rows: SessionSummary[] }): void => {
-    setSelectedIds((previous) => {
-      const next = new Set(previous)
-      const selectable = group.rows.filter((session) => !session.running && session.id !== currentSessionId(list))
-      const allSelected = selectable.length > 0 && selectable.every((session) => next.has(session.id))
-      for (const session of selectable) {
-        if (allSelected) next.delete(session.id)
-        else next.add(session.id)
-      }
-      return next
-    })
-  }, [currentSessionId(list)])
+    const ids = selectableIds([group], isOpened, isBlockedRow, (session) => session.id)
+    setSelectedIds((previous) => toggleAllSelected(previous, ids))
+  }, [isBlockedRow, isOpened])
 
   const handleBatchDelete = useCallback(async (): Promise<void> => {
-    const ids = [...selectedIds]
+    // The same set the count and the confirmation show: fold and filter
+    // narrow it together, so a hidden session is never deleted behind the
+    // operator's back.
+    const ids = selectedAmong(selectedIds, batchSelectable)
     if (ids.length === 0) return
     if (!window.confirm(strings.batchDeleteConfirm.replace('{count}', String(ids.length)))) return
     setNotice(null)
@@ -1509,7 +1856,7 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
     }
     // Same as single delete: drop deleted sessions from the retained summaries.
     void (sessions as unknown as { refresh?: () => Promise<unknown> }).refresh?.()
-  }, [selectedIds, strings, list.byId, loadTrash, showNotice, sessions])
+  }, [selectedIds, batchSelectable, strings, list.byId, loadTrash, showNotice, sessions])
 
   const handleRestore = useCallback(async (sessionId: string, title: string): Promise<void> => {
     if (!window.confirm(strings.restoreConfirm.replace('{title}', title))) return
@@ -1756,6 +2103,15 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
     if (isArchived) metaParts.push(strings.archived)
     if (protectedReason !== '' && !isCurrent) metaParts.push(protectedReason)
     const statsOpen = statsId === session.id
+    const actions: RowActionItem[] = [
+      { key: 'continue', label: strings.continue, title: isRunning ? strings.running : strings.continue, disabled: isRunning || busy, onClick: () => handleContinue(session.id) },
+      { key: 'fork', label: strings.fork, disabled: isRunning || busy, onClick: () => void handleFork(session.id) },
+      ...isRunning ? [{ key: 'pause', label: strings.pause, disabled: busy, onClick: () => void handlePause(session.id) }] : [],
+      ...isArchived ? [{ key: 'restore', label: strings.restore, disabled: busy, onClick: () => void handleRestore(session.id, session.displayTitle) }] : [],
+      { key: 'stats', label: strings.stats, disabled: busy, onClick: () => void handleStats(session.id) },
+      { key: 'folder', label: strings.folder, disabled: busy, onClick: () => void handleOpenFolder(session.id) },
+      { key: 'delete', label: busy ? strings.deleting : strings.delete, danger: true, disabled: isRunning || busy, title: protectedReason !== '' && !isCurrent ? protectedReason : strings.delete, onClick: () => void handleDelete(session.id, session.displayTitle) },
+    ]
     return createElement('li', {
       key: session.id,
       className: 'dsh-delete-session__row',
@@ -1811,65 +2167,10 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
         ),
         createElement('div', { className: 'dsh-delete-session__row-meta', title: metaParts.join(' · ') }, metaParts.join(' · ')),
       ),
-      createElement(Button, {
-        className: 'dsh-row-action',
-        variant: 'outline',
-        size: 'sm',
-        disabled: isRunning || busy,
-        title: isRunning ? strings.running : strings.continue,
-        onClick: () => handleContinue(session.id),
-        children: strings.continue,
-      }),
-      createElement(Button, {
-        className: 'dsh-row-action',
-        variant: 'outline',
-        size: 'sm',
-        disabled: isRunning || busy,
-        title: strings.fork,
-        onClick: () => void handleFork(session.id),
-        children: strings.fork,
-      }),
-      isRunning && createElement(Button, {
-        className: 'dsh-row-action',
-        variant: 'outline',
-        size: 'sm',
-        disabled: busy,
-        onClick: () => void handlePause(session.id),
-        children: strings.pause,
-      }),
-      isArchived && createElement(Button, {
-        className: 'dsh-row-action',
-        variant: 'outline',
-        size: 'sm',
-        disabled: busy,
-        onClick: () => void handleRestore(session.id, session.displayTitle),
-        children: strings.restore,
-      }),
-      createElement(Button, {
-        className: 'dsh-row-action',
-        variant: 'outline',
-        size: 'sm',
-        disabled: busy,
-        onClick: () => void handleStats(session.id),
-        children: strings.stats,
-      }),
-      createElement(Button, {
-        className: 'dsh-row-action',
-        variant: 'outline',
-        size: 'sm',
-        disabled: busy,
-        onClick: () => void handleOpenFolder(session.id),
-        children: strings.folder,
-      }),
-      createElement(Button, {
-        className: 'dsh-row-action dsh-row-action--danger',
-        variant: 'outline',
-        size: 'sm',
-        icon: createElement(TrashIcon, { size: 16 }),
-        disabled: isRunning || busy,
-        title: protectedReason !== '' && !isCurrent ? protectedReason : strings.delete,
-        onClick: () => void handleDelete(session.id, session.displayTitle),
-        children: busy ? strings.deleting : strings.delete,
+      createElement(RowActions, {
+        strings,
+        items: actions,
+        compact,
       }),
     )
   }
@@ -1910,6 +2211,8 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
     )
   }
 
+  // The count, the confirm and the delete request all read this list.
+  const selectedNow = selectedAmong(selectedIds, batchSelectable)
   return createElement('div', { 'data-dsh-delete-session': '' },
     createElement('div', { className: 'dsh-delete-session__header' },
       createElement('span', { className: 'dsh-delete-session__title' }, strings.title),
@@ -1921,26 +2224,43 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
         onClick: () => setNewestFirst((value) => !value),
         children: newestFirst ? strings.sortNewest : strings.sortOldest,
       }),
-      createElement('span', { className: 'dsh-delete-session__count' }, strings.count(activeRows.length)),
+      createElement('span', { className: 'dsh-delete-session__count' },
+        searchActive
+          ? strings.countFiltered(matchedRows.length, activeRows.length)
+          : strings.count(activeRows.length),
+      ),
     ),
+    createElement('input', {
+      type: 'search',
+      className: 'dsh-delete-session__search',
+      value: query,
+      placeholder: strings.searchPlaceholder,
+      'aria-label': strings.searchPlaceholder,
+      onChange: (event: ChangeEvent<HTMLInputElement>) => setQuery(event.target.value),
+      onKeyDown: (event: ReactKeyboardEvent<HTMLInputElement>) => {
+        if (event.key === 'Escape' && query !== '') {
+          event.stopPropagation()
+          setQuery('')
+        }
+      },
+    }),
     activeRows.length > 0 && createElement('div', { className: 'dsh-delete-session__batch' },
       createElement('label', { className: 'dsh-delete-session__batch-select-all' },
         createElement('input', {
           type: 'checkbox',
-          checked: activeRows.some((session) => !session.running && session.id !== currentSessionId(list))
-            && activeRows.every((session) => session.running || session.id === currentSessionId(list) || selectedIds.has(session.id)),
+          checked: allSelected(batchSelectable, selectedIds),
           onChange: () => toggleSelectAll(),
           'aria-label': strings.selectAll,
         }),
         createElement('span', null, strings.selectAll),
       ),
-      createElement('span', { className: 'dsh-delete-session__batch-count' }, strings.selectedCount(selectedIds.size)),
+      createElement('span', { className: 'dsh-delete-session__batch-count' }, strings.selectedCount(selectedNow.length)),
       createElement(Button, {
         className: 'dsh-row-action dsh-row-action--danger',
         variant: 'outline',
         size: 'sm',
         icon: createElement(TrashIcon, { size: 16 }),
-        disabled: selectedIds.size === 0,
+        disabled: selectedNow.length === 0,
         title: strings.batchDelete,
         onClick: () => void handleBatchDelete(),
         children: strings.batchDelete,
@@ -1951,7 +2271,9 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
     }, notice.text),
     activeRows.length === 0
       ? createElement('div', { className: 'dsh-delete-session__empty' }, strings.empty)
-      : activeGroups.map((group, index) => renderWorkspaceGroup(group, index)),
+      : matchedRows.length === 0
+        ? createElement('div', { className: 'dsh-delete-session__empty' }, strings.searchEmpty)
+        : activeGroups.map((group, index) => renderWorkspaceGroup(group, index)),
     archivedRows.length > 0 && createElement('div', { className: 'dsh-delete-session__group' },
       createElement('button', {
         type: 'button',
@@ -2296,13 +2618,27 @@ function DeleteCurrentButton({ sessionId }: DeleteCurrentButtonProps): ReactElem
       }
     })()
   }
+  const compact = useMediaQuery(COMPACT_QUERY)
   return createElement('button', {
     type: 'button',
     'data-dsh-delete-current': '',
+    className: compact ? 'dsh-header-utility--compact' : undefined,
     title: strings.deleteCurrent,
     'aria-label': strings.deleteCurrent,
     onClick: handleClick,
-    children: strings.deleteCurrent,
+    children: compact
+      ? createElement('svg', {
+          viewBox: '0 0 24 24',
+          width: 15,
+          height: 15,
+          fill: 'none',
+          stroke: 'currentColor',
+          'stroke-width': '2',
+          'stroke-linecap': 'round',
+          'stroke-linejoin': 'round',
+          'aria-hidden': true,
+        }, createElement('path', { d: 'M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m-9 0v13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V6' }))
+      : strings.deleteCurrent,
   })
 }
 
@@ -2507,14 +2843,33 @@ interface DrawerInjected {
 /** "对话管理" header button: open the drawer on the main list. */
 function HeaderManageButton(_props: DrawerInjected): ReactElement {
   const strings = useLocaleStrings()
+  // Below 720px the label costs the official team/preset bar its room, so the
+  // utility shrinks to its icon (the title/aria-label keep it discoverable).
+  const compact = useMediaQuery(COMPACT_QUERY)
   return createElement('button', {
     type: 'button',
     'data-dsh-header-button': '',
+    className: compact ? 'dsh-header-utility--compact' : undefined,
     title: strings.manageButton,
+    'aria-label': strings.manageButton,
     onClick: () => {
       setDrawer({ open: true, view: 'manage' })
     },
-    children: strings.manageButton,
+    children: compact
+      ? createElement('svg', {
+          viewBox: '0 0 24 24',
+          width: 15,
+          height: 15,
+          fill: 'none',
+          stroke: 'currentColor',
+          'stroke-width': '2',
+          'stroke-linecap': 'round',
+          'stroke-linejoin': 'round',
+          'aria-hidden': true,
+        }, createElement('path', {
+          d: 'M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z',
+        }))
+      : strings.manageButton,
   })
 }
 
@@ -2552,6 +2907,8 @@ interface DrawerRow {
 function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
   const state = useDrawerState()
   const strings = useLocaleStrings()
+  // One matchMedia listener for the drawer; every row reuses the verdict.
+  const compact = useMediaQuery(COMPACT_QUERY)
   // Subscribe to the official session store (same source the sidebar uses):
   // running / pendingInteraction / completed stay live and in sync.
   const subscribe = useCallback((fn: () => void): (() => void) => sessions.list.subscribe(fn), [sessions])
@@ -2569,7 +2926,10 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
   const [statsId, setStatsId] = useState<string | null>(null)
   const [stats, setStats] = useState<StatsState | null>(null)
   const unread = useUnread()
-  const [moreOpenId, setMoreOpenId] = useState<string | null>(null)
+  // Search needle and the workspaces opened past the fold (null = never chose).
+  const [query, setQuery] = useState('')
+  const [expandedChoice, setExpandedChoice] = useState<ReadonlySet<string> | null>(() => loadExpanded())
+  const dragStartRef = useRef<{ x: number; y: number; workspaceId: string } | null>(null)
   const [newestFirst, setNewestFirst] = useState(true)
   const [dragWorkspaceId, setDragWorkspaceId] = useState<string | null>(null)
   // Drop slot: 'before:<id>' inserts before that workspace, 'end' appends.
@@ -2598,16 +2958,6 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
     : null
 
   // Close the per-row "More" menu on outside pointer-down.
-  useEffect(() => {
-    if (moreOpenId === null) return
-    const onPointerDown = (event: MouseEvent): void => {
-      if (!(event.target instanceof Element)) return
-      if (event.target.closest('.dsh-delete-session__more-wrap') !== null) return
-      setMoreOpenId(null)
-    }
-    document.addEventListener('pointerdown', onPointerDown)
-    return () => document.removeEventListener('pointerdown', onPointerDown)
-  }, [moreOpenId])
 
   const load = useCallback(async (): Promise<void> => {
     try {
@@ -2891,6 +3241,14 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
     const metaParts = [row.cwd ?? strings.noCwd]
     if (row.archived) metaParts.push(strings.archived)
     if (row.running) metaParts.push(strings.running)
+    const actions: RowActionItem[] = [
+      { key: 'continue', label: strings.continue, disabled: row.running || busy, onClick: () => handleContinue(row.sessionId) },
+      { key: 'fork', label: strings.fork, disabled: row.running || busy, onClick: () => void handleFork(row.sessionId) },
+      ...row.archived ? [{ key: 'restore', label: strings.restore, disabled: busy, onClick: () => void handleRestore(row.sessionId, row.title) }] : [],
+      { key: 'stats', label: strings.stats, disabled: busy, onClick: () => void handleStats(row.sessionId) },
+      { key: 'folder', label: strings.folder, disabled: busy, onClick: () => void handleOpenFolder(row.sessionId) },
+      { key: 'delete', label: strings.delete, danger: true, disabled: row.running || busy, title: row.running ? strings.running : strings.delete, onClick: () => void handleDelete(row.sessionId, row.title) },
+    ]
     return createElement('li', {
       key: row.sessionId,
       className: 'dsh-delete-session__row',
@@ -2934,70 +3292,10 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
         ),
         createElement('div', { className: 'dsh-delete-session__row-meta', title: metaParts.join(' · ') }, metaParts.join(' · ')),
       ),
-      createElement(Button, {
-        className: 'dsh-row-action',
-        variant: 'outline', size: 'sm', disabled: row.running || busy,
-        onClick: () => handleContinue(row.sessionId), children: strings.continue,
-      }),
-      createElement('span', { className: 'dsh-delete-session__more-wrap' },
-        createElement(Button, {
-          className: 'dsh-row-action',
-          variant: 'outline', size: 'sm', disabled: busy,
-          onClick: () => setMoreOpenId(moreOpenId === row.sessionId ? null : row.sessionId),
-          children: strings.more,
-        }),
-        moreOpenId === row.sessionId && createElement('div', { className: 'dsh-delete-session__more-menu' },
-          createElement('button', {
-            type: 'button',
-            className: 'dsh-delete-session__more-item',
-            disabled: busy,
-            onClick: () => {
-              setMoreOpenId(null)
-              void handleStats(row.sessionId)
-            },
-          }, strings.stats),
-          createElement('button', {
-            type: 'button',
-            className: 'dsh-delete-session__more-item',
-            disabled: busy,
-            onClick: () => {
-              setMoreOpenId(null)
-              void handleOpenFolder(row.sessionId)
-            },
-          }, strings.folder),
-          createElement('button', {
-            type: 'button',
-            className: 'dsh-delete-session__more-item',
-            disabled: row.running || busy,
-            onClick: () => {
-              setMoreOpenId(null)
-              void handleFork(row.sessionId)
-            },
-          }, strings.fork),
-          createElement('button', {
-            type: 'button',
-            className: 'dsh-delete-session__more-item dsh-delete-session__more-item--danger',
-            disabled: row.running || busy,
-            onClick: () => {
-              setMoreOpenId(null)
-              void handleDelete(row.sessionId, row.title)
-            },
-          }, strings.delete),
-        ),
-      ),
-      row.archived && createElement(Button, {
-        className: 'dsh-row-action',
-        variant: 'outline', size: 'sm', disabled: busy,
-        onClick: () => void handleRestore(row.sessionId, row.title), children: strings.restore,
-      }),
-      createElement(Button, {
-        className: 'dsh-row-action dsh-row-action--danger',
-        variant: 'outline', size: 'sm',
-        icon: createElement(TrashIcon, { size: 16 }),
-        disabled: row.running || busy,
-        title: row.running ? strings.running : strings.delete,
-        onClick: () => void handleDelete(row.sessionId, row.title),
-        children: strings.delete,
+      createElement(RowActions, {
+        strings,
+        items: actions,
+        compact,
       }),
     )
   }
@@ -3043,15 +3341,38 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
   // (updatedAt), newest first by default, toggled by the drawer sort button.
   const sortRows = (list: DrawerRow[]): DrawerRow[] =>
     [...list].sort((a, b) => (newestFirst ? b.updatedAt - a.updatedAt : a.updatedAt - b.updatedAt))
-  const activeGroups: { workspaceId: string; title: string; rows: DrawerRow[] }[] = []
-  for (const view of workspaces) {
-    const groupRows = sortRows(activeRows.filter((row) => view.sessionIds.includes(row.sessionId as WireSessionId)))
-    if (groupRows.length > 0) activeGroups.push({ workspaceId: view.workspaceId, title: view.title || view.path, rows: groupRows })
+  const searchActive = query.trim() !== ''
+  const matchedRows = filterSessions(activeRows, query, (row) => ({
+    title: row.title,
+    cwd: row.cwd,
+    id: row.sessionId,
+  }))
+
+  /** Build the workspace buckets over one row set, in workspace order. */
+  const buildGroups = (source: DrawerRow[]): { workspaceId: string; title: string; rows: DrawerRow[] }[] => {
+    const groups: { workspaceId: string; title: string; rows: DrawerRow[] }[] = []
+    for (const view of workspaces) {
+      const groupRows = sortRows(source.filter((row) => view.sessionIds.includes(row.sessionId as WireSessionId)))
+      if (groupRows.length > 0) groups.push({ workspaceId: view.workspaceId, title: view.title || view.path, rows: groupRows })
+    }
+    const ungrouped = sortRows(source.filter((row) =>
+      !workspaces.some((view) => view.sessionIds.includes(row.sessionId as WireSessionId))))
+    if (ungrouped.length > 0) groups.push({ workspaceId: '__ungrouped__', title: strings.ungrouped, rows: ungrouped })
+    return groups
   }
-  const ungroupedActive = sortRows(activeRows.filter((row) =>
-    !workspaces.some((view) => view.sessionIds.includes(row.sessionId as WireSessionId))))
-  if (ungroupedActive.length > 0) activeGroups.push({ workspaceId: '__ungrouped__', title: strings.ungrouped, rows: ungroupedActive })
+  const activeGroups = buildGroups(matchedRows)
   groupsRef.current = activeGroups
+
+  // A workspace folds above the threshold; opening it once is remembered.
+  const openedGroups = expandedChoice ?? EMPTY_IDS
+  const isOpened = (workspaceId: string): boolean => searchActive || openedGroups.has(workspaceId)
+  const toggleGroup = (workspaceId: string): void => {
+    const next = new Set(openedGroups)
+    if (next.has(workspaceId)) next.delete(workspaceId)
+    else next.add(workspaceId)
+    setExpandedChoice(next)
+    saveExpanded(next)
+  }
 
   // Drag-and-drop workspace reordering through the official wire API.
   // Slot-based: dropping into a slot inserts the dragged workspace there;
@@ -3136,28 +3457,43 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
     group: { workspaceId: string; title: string; rows: DrawerRow[] },
     index: number,
   ): ReactElement => {
-    const draggable = group.workspaceId !== '__ungrouped__'
+    // Reordering is disabled while filtering: the drop judge reads the visible
+    // group order, which a filter no longer reflects.
+    const draggable = group.workspaceId !== '__ungrouped__' && !searchActive
+    const foldable = isFoldable(group.rows.length)
+    const opened = isOpened(group.workspaceId)
     return createElement('div', {
-      className: 'dsh-delete-session__group-label' + (draggable ? ' dsh-delete-session__group-label--drag' : ''),
+      className: 'dsh-delete-session__group-label'
+        + (foldable ? ' dsh-delete-session__group-label--foldable' : '')
+        + (draggable ? ' dsh-delete-session__group-label--drag' : ''),
       'data-drag-workspace': group.workspaceId,
       'data-dragging': dragWorkspaceId === group.workspaceId || undefined,
       'data-drop-swap': dropSlot === `swap:${group.workspaceId}` || undefined,
-      title: draggable ? strings.workspaceDragHint : undefined,
-      onPointerDown: draggable ? (e: PointerEvent) => {
+      title: [draggable ? strings.workspaceDragHint : '', foldable ? (opened ? strings.foldHintOpen : strings.foldHintClosed) : '']
+        .filter((part) => part !== '')
+        .join(' · ') || undefined,
+      onPointerDown: (e: PointerEvent) => {
         if (e.button !== 0) return
-        e.preventDefault()
-        setDragWorkspaceId(group.workspaceId)
-        dropSlotRef.current = null
-        setDropSlot(null)
-        const el = e.currentTarget as HTMLElement
-        try {
-          el.setPointerCapture(e.pointerId)
-        } catch {
-          // Capture is best-effort; moves still arrive while over the element.
+        // Drag begins only once the pointer travels (see onPointerMove), so a
+        // tap stays available for opening/folding the workspace.
+        dragStartRef.current = { x: e.clientX, y: e.clientY, workspaceId: group.workspaceId }
+      },
+      onPointerMove: (e: PointerEvent) => {
+        const start = dragStartRef.current
+        if (start === null || start.workspaceId !== group.workspaceId) return
+        if (dragWorkspaceId === null) {
+          // Below the threshold this is still a tap (open/fold), not a reorder.
+          if (!draggable) return
+          if (Math.hypot(e.clientX - start.x, e.clientY - start.y) < 4) return
+          setDragWorkspaceId(group.workspaceId)
+          dropSlotRef.current = null
+          setDropSlot(null)
+          try {
+            ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+          } catch {
+            // Capture is best-effort; moves still arrive while over the element.
+          }
         }
-      } : undefined,
-      onPointerMove: draggable ? (e: PointerEvent) => {
-        if (dragWorkspaceId === null) return
         // Fuzzy judge: map the pointer Y to the nearest workspace label inside
         // this panel. Anywhere below a label (its sessions, the gap) counts as
         // that label's "after"; the upper half of the label itself is "before".
@@ -3195,17 +3531,34 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
         }
         dropSlotRef.current = slot
         setDropSlot(slot)
-      } : undefined,
-      onPointerUp: draggable ? (e: PointerEvent) => {
-        if (dragWorkspaceId === null) return
+      },
+      onPointerUp: (e: PointerEvent) => {
+        const start = dragStartRef.current
+        dragStartRef.current = null
+        if (dragWorkspaceId === null) {
+          // A press that never moved: open or fold this workspace.
+          if (foldable
+            && start !== null && start.workspaceId === group.workspaceId
+            && Math.hypot(e.clientX - start.x, e.clientY - start.y) < 4) {
+            toggleGroup(group.workspaceId)
+          }
+          return
+        }
         try {
           ;(e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId)
         } catch {
           // Noop when capture was never granted.
         }
         void handleWorkspaceDrop(dropSlotRef.current)
-      } : undefined,
+      },
+      onPointerCancel: () => { dragStartRef.current = null },
       children: [
+        foldable
+          ? createElement('span', {
+              className: 'dsh-delete-session__group-chevron',
+              'aria-hidden': 'true',
+            }, opened ? '▾' : '▸')
+          : createElement('span', { className: 'dsh-delete-session__group-chevron', 'aria-hidden': 'true' }, ''),
         createElement('span', { className: 'dsh-delete-session__group-label-text' }, `${group.title} (${group.rows.length})`),
         draggable ? createElement('span', { className: 'dsh-delete-session__group-actions' },
           createElement(Button, {
@@ -3249,6 +3602,9 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
   // The group block is pure presentation; the thin line hugs the group edge.
   const renderWorkspaceGroup = (group: { workspaceId: string; title: string; rows: DrawerRow[] }, index: number): ReactElement => {
     const next = index + 1 < activeGroups.length ? activeGroups[index + 1] : null
+    const opened = isOpened(group.workspaceId)
+    const shown = windowRows(group.rows, opened)
+    const hidden = hiddenRows(group.rows.length, opened)
     return createElement('div', {
       key: group.workspaceId,
       className: 'dsh-delete-session__group',
@@ -3258,8 +3614,15 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
     },
       renderWorkspaceLabel(group, index),
       createElement('ul', { className: 'dsh-delete-session__list' },
-        ...group.rows.map((row) => renderRow(row)),
+        ...shown.map((row) => renderRow(row)),
       ),
+      hidden > 0
+        ? createElement('button', {
+            type: 'button',
+            className: 'dsh-delete-session__fold-more',
+            onClick: () => toggleGroup(group.workspaceId),
+          }, strings.foldMore(hidden))
+        : null,
     )
   }
 
@@ -3271,6 +3634,11 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
     createElement('div', { 'data-dsh-drawer': '' },
       createElement('div', { className: 'dsh-drawer__header' },
         createElement('span', { className: 'dsh-drawer__title' }, strings.title),
+        createElement('span', { className: 'dsh-delete-session__count' },
+          searchActive
+            ? strings.countFiltered(matchedRows.length, activeRows.length)
+            : strings.count(activeRows.length),
+        ),
         createElement(Button, {
           className: 'dsh-delete-session__sort',
           variant: 'ghost',
@@ -3308,9 +3676,25 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
       createElement('div', { className: 'dsh-drawer__body' },
         state.pinned && createElement('div', { className: 'dsh-drawer__hint' }, strings.drawerPinHint),
         loadError && createElement('div', { className: 'dsh-delete-session__notice dsh-delete-session__notice--error' }, strings.trashLoadFailed),
+        createElement('input', {
+          type: 'search',
+          className: 'dsh-delete-session__search',
+          value: query,
+          placeholder: strings.searchPlaceholder,
+          'aria-label': strings.searchPlaceholder,
+          onChange: (event: ChangeEvent<HTMLInputElement>) => setQuery(event.target.value),
+          onKeyDown: (event: ReactKeyboardEvent<HTMLInputElement>) => {
+            if (event.key === 'Escape' && query !== '') {
+              event.stopPropagation()
+              setQuery('')
+            }
+          },
+        }),
         activeRows.length === 0
           ? createElement('div', { className: 'dsh-delete-session__empty' }, strings.empty)
-          : activeGroups.map((group, index) => renderWorkspaceGroup(group, index)),
+          : matchedRows.length === 0
+            ? createElement('div', { className: 'dsh-delete-session__empty' }, strings.searchEmpty)
+            : activeGroups.map((group, index) => renderWorkspaceGroup(group, index)),
         archivedRows.length > 0 && createElement('div', { className: 'dsh-delete-session__group' },
           createElement('button', {
             type: 'button',
