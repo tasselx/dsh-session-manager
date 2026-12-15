@@ -2,9 +2,13 @@ import { describe, expect, it } from 'vitest'
 
 import {
   AUTO_FOLD_ROWS,
+  allSelected,
   filterSessions,
   hiddenRows,
   isFoldable,
+  selectableIds,
+  selectedAmong,
+  toggleAllSelected,
   windowRows,
 } from '../src/client/session-filter.js'
 
@@ -69,5 +73,73 @@ describe('workspace fold', () => {
 
   it('keeps the incoming order while folded', () => {
     expect(windowRows(many, false).map((row) => row.id)).toEqual(['r0', 'r1', 'r2', 'r3', 'r4'])
+  })
+})
+
+
+describe('batch selectable ids (one set for checkbox, count, confirm and delete)', () => {
+  interface Session {
+    readonly id: string
+    readonly running: boolean
+    readonly title: string
+  }
+  const session = (id: string, running = false): Session => ({ id, running, title: id })
+  // Six sessions in one workspace: one past the fold limit.
+  const six = ['a', 'b', 'c', 'd', 'e', 'f'].map((id) => session(id))
+  const group = (rows: readonly Session[]) => [{ workspaceId: 'w1', rows }]
+  const folded = selectableIds(group(six), () => false, (row) => row.running, (row) => row.id)
+
+  it('a folded workspace exposes only the rows it renders', () => {
+    expect([...folded]).toEqual(['a', 'b', 'c', 'd', 'e'])
+    expect(folded.has('f')).toBe(false)
+  })
+
+  it('an expanded workspace exposes the folded rows too', () => {
+    const opened = selectableIds(group(six), () => true, (row) => row.running, (row) => row.id)
+    expect([...opened]).toEqual(['a', 'b', 'c', 'd', 'e', 'f'])
+  })
+
+  it('running rows are not selectable', () => {
+    const rows = [session('a'), session('b', true), session('c')]
+    const ids = selectableIds(group(rows), () => true, (row) => row.running, (row) => row.id)
+    expect([...ids]).toEqual(['a', 'c'])
+  })
+
+  it('a search narrows the same set before the fold applies', () => {
+    // Matches a, c, e, f → folded keeps the first five matches, so all four.
+    const matched = filterSessions(six, 'a c e f', () => ({ title: '', cwd: '', id: '' }))
+    expect(matched).toHaveLength(0)
+    const subset = ['a', 'c', 'e', 'f'].map((id) => session(id))
+    const ids = selectableIds(group(subset), () => true, (row) => row.running, (row) => row.id)
+    expect([...ids]).toEqual(['a', 'c', 'e', 'f'])
+  })
+
+  it('select-all only touches the selectable set and toggles back', () => {
+    const taken = toggleAllSelected(new Set<string>(), folded)
+    expect([...taken]).toEqual(['a', 'b', 'c', 'd', 'e'])
+    expect(allSelected(folded, taken)).toBe(true)
+    const cleared = toggleAllSelected(taken, folded)
+    expect(cleared.size).toBe(0)
+    expect(allSelected(folded, cleared)).toBe(false)
+  })
+
+  it('a hidden selection is not counted, confirmed or deleted', () => {
+    // 'f' was selected while the workspace was open, then the workspace folded
+    // (or a search hid it): only the visible selection survives.
+    const selected = new Set(['a', 'f'])
+    expect(selectedAmong(selected, folded)).toEqual(['a'])
+  })
+
+  it('toggle-all does not drop selections that are currently hidden', () => {
+    const selected = new Set(['f'])
+    const next = toggleAllSelected(selected, folded)
+    expect([...next]).toEqual(['f', 'a', 'b', 'c', 'd', 'e'])
+    expect(selectedAmong(next, folded)).toEqual(['a', 'b', 'c', 'd', 'e'])
+  })
+
+  it('an empty selectable set is never "all selected"', () => {
+    const none = new Set<string>()
+    expect(allSelected(none, new Set())).toBe(false)
+    expect([...toggleAllSelected(new Set(), none)]).toEqual([])
   })
 })

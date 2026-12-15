@@ -70,3 +70,76 @@ export function windowRows<Row>(rows: readonly Row[], expanded: boolean, limit =
 export function hiddenRows(total: number, expanded: boolean, limit = AUTO_FOLD_ROWS): number {
   return expanded || total <= limit ? 0 : total - limit
 }
+
+/** One workspace bucket as the list renders it. */
+export interface SelectableGroup<Row> {
+  readonly workspaceId: string
+  readonly rows: readonly Row[]
+}
+
+/**
+ * The IDs a batch action may touch: the rows actually rendered (fold state
+ * applied) minus rows the operator cannot act on (running, or the open one).
+ *
+ * ONE derivation for "what select-all means": the select-all checkbox, the
+ * selected count, the confirmation text and the delete request all read this
+ * set, so they cannot disagree. A folded row is not silently deleted, and a
+ * search narrows all four together.
+ *
+ * @param groups - workspace buckets in display order.
+ * @param isOpened - whether a workspace is expanded (search forces true).
+ * @param isBlocked - rows that may not be selected (running / current).
+ * @param idOf - row → session id.
+ * @param limit - rows shown while folded.
+ */
+export function selectableIds<Row>(
+  groups: readonly SelectableGroup<Row>[],
+  isOpened: (workspaceId: string) => boolean,
+  isBlocked: (row: Row) => boolean,
+  idOf: (row: Row) => string,
+  limit = AUTO_FOLD_ROWS,
+): Set<string> {
+  const ids = new Set<string>()
+  for (const group of groups) {
+    for (const row of windowRows(group.rows, isOpened(group.workspaceId), limit)) {
+      if (!isBlocked(row)) ids.add(idOf(row))
+    }
+  }
+  return ids
+}
+
+/** Whether every selectable row is currently selected (false when none are). */
+export function allSelected(
+  selectable: ReadonlySet<string>,
+  selected: ReadonlySet<string>,
+): boolean {
+  if (selectable.size === 0) return false
+  for (const id of selectable) if (!selected.has(id)) return false
+  return true
+}
+
+/**
+ * Toggle "select all" over `selectable` (or clear them, when all are already
+ * selected). Selections that are not selectable right now are left untouched:
+ * a filter or a fold must not silently drop what the operator picked earlier.
+ */
+export function toggleAllSelected(
+  selected: ReadonlySet<string>,
+  selectable: ReadonlySet<string>,
+): Set<string> {
+  const next = new Set(selected)
+  const takeAll = !allSelected(selectable, selected)
+  for (const id of selectable) {
+    if (takeAll) next.add(id)
+    else next.delete(id)
+  }
+  return next
+}
+
+/** Selected IDs that are selectable right now, in render order. */
+export function selectedAmong(
+  selected: ReadonlySet<string>,
+  selectable: ReadonlySet<string>,
+): string[] {
+  return [...selectable].filter((id) => selected.has(id))
+}

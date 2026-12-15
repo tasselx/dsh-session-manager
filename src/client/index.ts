@@ -30,7 +30,7 @@ import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
 import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
 import { createElement, Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ChangeEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactElement } from 'react'
 import { createPortal } from 'react-dom'
-import { filterSessions, hiddenRows, isFoldable, windowRows } from './session-filter.ts'
+import { allSelected, filterSessions, hiddenRows, isFoldable, selectableIds, selectedAmong, toggleAllSelected, windowRows } from './session-filter.ts'
 import {
   COMPACTION_THRESHOLD_ROUTE,
   DELETE_ROUTE,
@@ -1486,6 +1486,15 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
     saveExpanded(next)
   }
 
+  // One derivation of "what a batch action may touch": the rows this render
+  // actually shows (fold state applied, so a folded row is not silently
+  // deleted) minus running / current sessions. The select-all checkbox, the
+  // selected count, the confirmation text and the delete request all read
+  // this set, so they cannot disagree.
+  const isBlockedRow = (session: SessionSummary): boolean =>
+    session.running || session.id === currentSessionId(list)
+  const batchSelectable = selectableIds(activeGroups, isOpened, isBlockedRow, (session) => session.id)
+
   // Custom pointer-based drag & drop (HTML5 DnD drops were unreliable here).
   // The judge zone is the LABEL itself: its upper half inserts before the
   // workspace, its lower half after it. "After A" and "before B" normalize to
@@ -1560,9 +1569,11 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
     const draggable = group.workspaceId !== '__ungrouped__' && !searchActive
     const foldable = isFoldable(group.rows.length)
     const opened = isOpened(group.workspaceId)
-    const workspaceSelectable = group.rows.filter((session) => !session.running && session.id !== currentSessionId(list))
-    const workspaceAllSelected = workspaceSelectable.length > 0 && workspaceSelectable.every((session) => selectedIds.has(session.id))
-    const workspaceSomeSelected = workspaceSelectable.some((session) => selectedIds.has(session.id))
+    // Only rows this workspace actually renders: a folded-away session must
+    // not be selected by its workspace's "select all".
+    const workspaceSelectable = selectableIds([group], isOpened, isBlockedRow, (session) => session.id)
+    const workspaceAllSelected = allSelected(workspaceSelectable, selectedIds)
+    const workspaceSomeSelected = [...workspaceSelectable].some((id) => selectedIds.has(id))
     return createElement('div', {
       className: 'dsh-delete-session__group-label'
         + (foldable ? ' dsh-delete-session__group-label--foldable' : '')
@@ -1658,7 +1669,7 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
           type: 'checkbox',
           className: 'dsh-delete-session__checkbox dsh-delete-session__workspace-checkbox',
           checked: workspaceAllSelected,
-          disabled: workspaceSelectable.length === 0,
+          disabled: workspaceSelectable.size === 0,
           title: strings.selectWorkspace,
           'aria-label': strings.selectWorkspace,
           ref: (el: HTMLInputElement | null) => {
@@ -1794,39 +1805,21 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
   }, [])
 
   const toggleSelectAll = useCallback((): void => {
-    setSelectedIds((previous) => {
-      const next = new Set(previous)
-      // Only the rows the filter left visible: "select all" must never reach
-      // past what the operator is looking at.
-      const selectable = (searchActive ? matchedRows : activeRows)
-        .filter((session) => !session.running && session.id !== currentSessionId(list))
-      const allSelected = selectable.length > 0 && selectable.every((session) => next.has(session.id))
-      for (const session of selectable) {
-        if (allSelected) next.delete(session.id)
-        else next.add(session.id)
-      }
-      return next
-    })
-  }, [activeRows, matchedRows, searchActive, currentSessionId(list)])
+    // Toggles exactly the rows batchSelectable names — the same set the count,
+    // the confirmation and the delete request use.
+    setSelectedIds((previous) => toggleAllSelected(previous, batchSelectable))
+  }, [batchSelectable])
 
   const toggleSelectWorkspace = useCallback((group: { workspaceId: string; rows: SessionSummary[] }): void => {
-    setSelectedIds((previous) => {
-      const next = new Set(previous)
-      const selectable = group.rows.filter((session) => !session.running && session.id !== currentSessionId(list))
-      const allSelected = selectable.length > 0 && selectable.every((session) => next.has(session.id))
-      for (const session of selectable) {
-        if (allSelected) next.delete(session.id)
-        else next.add(session.id)
-      }
-      return next
-    })
-  }, [currentSessionId(list)])
+    const ids = selectableIds([group], isOpened, isBlockedRow, (session) => session.id)
+    setSelectedIds((previous) => toggleAllSelected(previous, ids))
+  }, [isBlockedRow, isOpened])
 
   const handleBatchDelete = useCallback(async (): Promise<void> => {
-    // The same narrowing for the delete itself: a selection hidden by the
-    // current filter must not be removed behind the operator's back.
-    const visible = new Set((searchActive ? matchedRows : activeRows).map((session) => session.id))
-    const ids = [...selectedIds].filter((id) => visible.has(id))
+    // The same set the count and the confirmation show: fold and filter
+    // narrow it together, so a hidden session is never deleted behind the
+    // operator's back.
+    const ids = selectedAmong(selectedIds, batchSelectable)
     if (ids.length === 0) return
     if (!window.confirm(strings.batchDeleteConfirm.replace('{count}', String(ids.length)))) return
     setNotice(null)
@@ -1863,7 +1856,7 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
     }
     // Same as single delete: drop deleted sessions from the retained summaries.
     void (sessions as unknown as { refresh?: () => Promise<unknown> }).refresh?.()
-  }, [selectedIds, strings, list.byId, loadTrash, showNotice, sessions])
+  }, [selectedIds, batchSelectable, strings, list.byId, loadTrash, showNotice, sessions])
 
   const handleRestore = useCallback(async (sessionId: string, title: string): Promise<void> => {
     if (!window.confirm(strings.restoreConfirm.replace('{title}', title))) return
@@ -2218,6 +2211,8 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
     )
   }
 
+  // The count, the confirm and the delete request all read this list.
+  const selectedNow = selectedAmong(selectedIds, batchSelectable)
   return createElement('div', { 'data-dsh-delete-session': '' },
     createElement('div', { className: 'dsh-delete-session__header' },
       createElement('span', { className: 'dsh-delete-session__title' }, strings.title),
@@ -2253,20 +2248,19 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
       createElement('label', { className: 'dsh-delete-session__batch-select-all' },
         createElement('input', {
           type: 'checkbox',
-          checked: (searchActive ? matchedRows : activeRows).some((session) => !session.running && session.id !== currentSessionId(list))
-            && (searchActive ? matchedRows : activeRows).every((session) => session.running || session.id === currentSessionId(list) || selectedIds.has(session.id)),
+          checked: allSelected(batchSelectable, selectedIds),
           onChange: () => toggleSelectAll(),
           'aria-label': strings.selectAll,
         }),
         createElement('span', null, strings.selectAll),
       ),
-      createElement('span', { className: 'dsh-delete-session__batch-count' }, strings.selectedCount(selectedIds.size)),
+      createElement('span', { className: 'dsh-delete-session__batch-count' }, strings.selectedCount(selectedNow.length)),
       createElement(Button, {
         className: 'dsh-row-action dsh-row-action--danger',
         variant: 'outline',
         size: 'sm',
         icon: createElement(TrashIcon, { size: 16 }),
-        disabled: selectedIds.size === 0,
+        disabled: selectedNow.length === 0,
         title: strings.batchDelete,
         onClick: () => void handleBatchDelete(),
         children: strings.batchDelete,
