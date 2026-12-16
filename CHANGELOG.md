@@ -8,6 +8,11 @@
 - **去掉设置导航的重复图标**：`lib/client.js` 不再附带早前的 nav-bubble 本地补丁，导航图标回归 DSH 官方实现（此前会出现气泡与齿轮并存）
 - 纯函数 `src/client/session-filter.ts`（搜索投影 + 折叠窗口）与 `tests/session-filter.test.ts`
 
+### 兼容
+
+- **适配 DSH 0.2.0 与 0.3.0-rc.1**：`package.json` 新增 `engines.dsh: >=0.2.0-rc.1 <0.4.0-0`（DSH 两侧都优先按 `engines.dsh` 判定，0.3 的安装门不再把本插件判为不兼容而要求逐版本豁免）；六个 `@deepseek-ai/dsh-*` peer 范围追加 `|| ^0.3.0-rc.1`；0.3 不再随宿主附带 `@deepseek-ai/dsh-scope`，该 peer 标为可选。
+- 实测：同一份候选包在 DSH `0.2.0-rc.2` 与 `0.3.0-rc.1` 的隔离环境中安装（无需 `allow-version`）、Web 会话管理页加载、`/dsh-session-manager/trash` 均正常；`0.2.2-rc.5` 只确认版本范围满足，未单独运行。
+
 ## v0.2.2 (2026-08-20)
 
 ### 修复
