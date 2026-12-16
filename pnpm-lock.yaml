@@ -21,16 +21,16 @@ importers:
         specifier: ^0.1.0-rc.6
         version: 0.1.0-rc.6(dbbdc746c667894778a416e501b0dc96)
       '@deepseek-ai/dsh-atomic-write':
-        specifier: ^0.1.0-rc.6
+        specifier: ^0.1.0-rc.6 || ^0.2.0-rc.1 || ^0.3.0-rc.1
         version: 0.1.0-rc.6(@deepseek-ai/cordis@..+..+..+..+..+AppData+Local+npm-cache+_npx+1e7f6d9597241db0+node_modules+@deepseek-ai+cordis)(@deepseek-ai/dsh-invariants@0.1.0-rc.6(@deepseek-ai/cordis@..+..+..+..+..+AppData+Local+npm-cache+_npx+1e7f6d9597241db0+node_modules+@deepseek-ai+cordis))
       '@deepseek-ai/dsh-scope':
-        specifier: ^0.1.0-rc.6
+        specifier: ^0.1.0-rc.6 || ^0.2.0-rc.1 || ^0.3.0-rc.1
         version: 0.1.0-rc.6(@deepseek-ai/cordis@..+..+..+..+..+AppData+Local+npm-cache+_npx+1e7f6d9597241db0+node_modules+@deepseek-ai+cordis)(@deepseek-ai/dsh-invariants@0.1.0-rc.6(@deepseek-ai/cordis@..+..+..+..+..+AppData+Local+npm-cache+_npx+1e7f6d9597241db0+node_modules+@deepseek-ai+cordis))
       '@deepseek-ai/dsh-settings':
-        specifier: ^0.1.0-rc.6
+        specifier: ^0.1.0-rc.6 || ^0.2.0-rc.1 || ^0.3.0-rc.1
         version: 0.1.0-rc.6(@deepseek-ai/cordis@..+..+..+..+..+AppData+Local+npm-cache+_npx+1e7f6d9597241db0+node_modules+@deepseek-ai+cordis)(@deepseek-ai/dsh-brand@0.1.0-rc.6(@deepseek-ai/cordis@..+..+..+..+..+AppData+Local+npm-cache+_npx+1e7f6d9597241db0+node_modules+@deepseek-ai+cordis)(@deepseek-ai/dsh-invariants@0.1.0-rc.6(@deepseek-ai/cordis@..+..+..+..+..+AppData+Local+npm-cache+_npx+1e7f6d9597241db0+node_modules+@deepseek-ai+cordis)))(@deepseek-ai/dsh-invariants@0.1.0-rc.6(@deepseek-ai/cordis@..+..+..+..+..+AppData+Local+npm-cache+_npx+1e7f6d9597241db0+node_modules+@deepseek-ai+cordis))(@deepseek-ai/schemastery@3.18.1)
       '@deepseek-ai/dsh-storage':
-        specifier: ^0.1.0-rc.6
+        specifier: ^0.1.0-rc.6 || ^0.2.0-rc.1 || ^0.3.0-rc.1
         version: 0.1.0-rc.6(@deepseek-ai/cordis@..+..+..+..+..+AppData+Local+npm-cache+_npx+1e7f6d9597241db0+node_modules+@deepseek-ai+cordis)(@deepseek-ai/dsh-invariants@0.1.0-rc.6(@deepseek-ai/cordis@..+..+..+..+..+AppData+Local+npm-cache+_npx+1e7f6d9597241db0+node_modules+@deepseek-ai+cordis))
       '@deepseek-ai/schemastery':
         specifier: ^3.18.1

@@ -31,7 +31,7 @@ Possibly the most feature-complete DSH session manager plugin out there: full se
 
 ## Install
 
-### From a release (recommended, DSH 0.2.0)
+### From a release (recommended, DSH 0.2.0 and later / 0.3.x)
 
 ```sh
 dsh plugin --profile web add https://github.com/tasselx/dsh-session-manager/releases/latest/download/dsh-session-manager.tgz
@@ -141,7 +141,7 @@ The dot next to a session's title shows one of four states: **blue** = manually 
 
 ## Compatibility
 
-Current version targets DSH `0.1.1-rc.1` and `0.2.0-rc.2` (depends on the `settings.section` / `settings.general.item` / `conversation.session.header.utilities` slots and the `ctx.sessionPersistence` / `ctx.workspaceRegistry` / `ctx.agents` / `ctx.storageDomain` / `ctx.agentPresets` services). If slots or service APIs change in a future DSH version, the plugin needs a matching update.
+Verified on DSH `0.2.0-rc.2` and `0.3.0-rc.1` (install, the Web session management page, `/dsh-session-manager/trash`); `package.json` declares `engines.dsh: >=0.2.0-rc.1 <0.4.0-0`, and `0.2.2-rc.5` was only checked against that range, not run. Depends on the `settings.section` / `settings.general.item` / `conversation.session.header.utilities` slots and the `ctx.sessionPersistence` / `ctx.workspaceRegistry` / `ctx.agents` / `ctx.storageDomain` / `ctx.agentPresets` services; DSH 0.3 no longer ships `@deepseek-ai/dsh-scope`, so that peer is optional. If slots or service APIs change in a future DSH version, the plugin needs a matching update.
 
 ## Development
 

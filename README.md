@@ -31,7 +31,7 @@
 
 ## 安装
 
-### 从 Release（推荐，适配 DSH 0.2.0）
+### 从 Release（推荐，适配 DSH 0.2.0 及以后 / 0.3.x）
 
 ```sh
 dsh plugin --profile web add https://github.com/tasselx/dsh-session-manager/releases/latest/download/dsh-session-manager.tgz
@@ -142,7 +142,7 @@ dsh plugin --profile web add /absolute/path/to/dsh-session-manager-0.2.2.tgz
 
 ## 兼容性
 
-当前版本适配 DSH `0.1.1-rc.1` 与 `0.2.0-rc.2`（依赖 `settings.section` / `settings.general.item` / `conversation.session.header.utilities` 插槽与 `ctx.sessionPersistence` / `ctx.workspaceRegistry` / `ctx.agents` / `ctx.storageDomain` / `ctx.agentPresets` 服务）。DSH 版本升级后如插槽或服务 API 变化，需要同步适配。
+当前版本在 DSH `0.2.0-rc.2` 与 `0.3.0-rc.1` 上实测通过（安装、Web 会话管理页、`/dsh-session-manager/trash`）；`package.json` 声明 `engines.dsh: >=0.2.0-rc.1 <0.4.0-0`，`0.2.2-rc.5` 只核对了版本范围满足、未单独运行。依赖 `settings.section` / `settings.general.item` / `conversation.session.header.utilities` 插槽与 `ctx.sessionPersistence` / `ctx.workspaceRegistry` / `ctx.agents` / `ctx.storageDomain` / `ctx.agentPresets` 服务；DSH 0.3 不再随宿主附带 `@deepseek-ai/dsh-scope`，该 peer 已标为可选。DSH 版本升级后如插槽或服务 API 变化，需要同步适配。
 
 ## 开发
 
