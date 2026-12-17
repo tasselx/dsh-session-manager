@@ -5,7 +5,7 @@ const PACKAGE_ID = 'dsh-session-manager'
 export default defineConfig([
   {
     name: PACKAGE_ID,
-    entry: { index: 'src/index.ts' },
+    entry: { index: 'src/index.ts', 'engine-threshold': 'src/engine-threshold.ts' },
     outDir: 'lib',
     format: 'esm',
     platform: 'node',

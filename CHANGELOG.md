@@ -13,6 +13,10 @@
 - **适配 DSH 0.2.0 与 0.3.0-rc.1**：`package.json` 新增 `engines.dsh: >=0.2.0-rc.1 <0.4.0-0`（DSH 两侧都优先按 `engines.dsh` 判定，0.3 的安装门不再把本插件判为不兼容而要求逐版本豁免）；六个 `@deepseek-ai/dsh-*` peer 范围追加 `|| ^0.3.0-rc.1`；0.3 不再随宿主附带 `@deepseek-ai/dsh-scope`，该 peer 标为可选。
 - 实测：同一份候选包在 DSH `0.2.0-rc.2` 与 `0.3.0-rc.1` 的隔离环境中安装（无需 `allow-version`）、Web 会话管理页加载、`/dsh-session-manager/trash` 均正常；`0.2.2-rc.5` 只确认版本范围满足，未单独运行。
 
+### 修复
+
+- **0.3 下压缩阈值不生效**：0.3 的 `dsh-compaction-basic` 用 `deepFreeze()` 冻结配置，原地写 `engine.config.thresholdRatio` 抛 TypeError 且被两处 catch 吞掉，阈值存进了存储但引擎仍按默认 0.8 跑。现在替换整个冻结的 config 对象（引擎的 `config` 属性是普通赋值），无法替换时安全返回 false；接口同时返回 `live` / `applied`。
+
 ## v0.2.2 (2026-08-20)
 
 ### 修复

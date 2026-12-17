@@ -40,6 +40,7 @@ import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
+import { setEngineThreshold, type CompactionEngine } from './engine-threshold.js'
 import { z } from 'zod'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { existsSync } from 'node:fs'
@@ -340,25 +341,51 @@ async function unarchive(ctx: Context, sessionId: SessionId): Promise<void> {
  * resolved threshold field takes effect immediately. Best-effort: failures
  * only warn.
  */
-async function applyThresholdToLiveAgents(ctx: Context, ratio: number): Promise<void> {
+/** Apply a ratio to every open agent; returns how many engines accepted it. */
+async function applyThresholdToLiveAgents(
+  ctx: Context,
+  ratio: number,
+): Promise<{ agents: number; applied: number }> {
+  const outcome = { agents: 0, applied: 0 }
   try {
     const presets = ctx.get('agentPresets') as
       | { serviceFor?(agent: { ctx: Context }, name: string): unknown }
       | undefined
-    if (presets?.serviceFor === undefined) return
+    if (presets?.serviceFor === undefined) return outcome
     const headers = (await ctx.sessionPersistence.list()).map(compatHeader)
     for (const header of headers) {
       const agent = ctx.agents.get(header.id)
       if (agent === undefined) continue
-      const engine = presets.serviceFor(agent, 'compaction') as
-        | { config?: { thresholdRatio?: unknown } }
-        | undefined
-      if (engine === undefined || engine.config === undefined) continue
-      engine.config.thresholdRatio = ratio
+      outcome.agents += 1
+      if (setEngineThreshold(presets.serviceFor(agent, 'compaction'), ratio)) {
+        outcome.applied += 1
+      }
     }
   } catch (error) {
     ctx.logger.warn('[dsh-session-manager] live-agent threshold update failed:', error)
   }
+  return outcome
+}
+
+/** Current ratio of the first open engine, for reporting what really applies. */
+async function liveEngineRatio(ctx: Context): Promise<number | undefined> {
+  try {
+    const presets = ctx.get('agentPresets') as
+      | { serviceFor?(agent: { ctx: Context }, name: string): unknown }
+      | undefined
+    if (presets?.serviceFor === undefined) return undefined
+    const headers = (await ctx.sessionPersistence.list()).map(compatHeader)
+    for (const header of headers) {
+      const agent = ctx.agents.get(header.id)
+      if (agent === undefined) continue
+      const engine = presets.serviceFor(agent, 'compaction') as CompactionEngine | undefined
+      const ratio = engine?.config?.thresholdRatio
+      if (typeof ratio === 'number') return ratio
+    }
+  } catch {
+    /* reporting is best effort */
+  }
+  return undefined
 }
 
 function setup(ctx: Context): Promise<() => Promise<void>> {
@@ -409,12 +436,7 @@ function setup(ctx: Context): Promise<() => Promise<void>> {
       ctx.on('agent/pre-step', async ({ agent }, next) => {
         try {
           if (configuredThreshold !== null && presets?.serviceFor !== undefined) {
-            const engine = presets.serviceFor(agent, 'compaction') as
-              | { config?: { thresholdRatio?: unknown } }
-              | undefined
-            if (engine?.config !== undefined && engine.config.thresholdRatio !== configuredThreshold) {
-              engine.config.thresholdRatio = configuredThreshold
-            }
+            setEngineThreshold(presets.serviceFor(agent, 'compaction'), configuredThreshold)
           }
         } catch {
           // Never let enforcement break a step.
@@ -755,7 +777,7 @@ function setup(ctx: Context): Promise<() => Promise<void>> {
               ratio = 0.8
             }
           }
-          respond(res, 200, { ok: true, ratio })
+          respond(res, 200, { ok: true, ratio, live: await liveEngineRatio(ctx) })
           return
         }
         if (req.method !== 'POST') return respond(res, 405, { ok: false, error: 'method-not-allowed' })
@@ -781,8 +803,8 @@ function setup(ctx: Context): Promise<() => Promise<void>> {
             } catch (error) {
               ctx.logger.debug('[dsh-session-manager] preset file not updated:', error)
             }
-            await applyThresholdToLiveAgents(ctx, ratio)
-            respond(res, 200, { ok: true })
+            const applied = await applyThresholdToLiveAgents(ctx, ratio)
+            respond(res, 200, { ok: true, ...applied, live: await liveEngineRatio(ctx) })
           })
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
