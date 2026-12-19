@@ -50,7 +50,7 @@ const TrashIcon = ((primitives as Record<string, unknown>).IconTrashOutline16
   ?? (primitives as Record<string, unknown>).IconTrashOutlineRegular) as (props: { size?: number }) => ReactElement
 
 export const name = 'dsh-session-manager/client'
-export const inject = ['slots', 'locale', 'connection', 'sessions', 'workspaces']
+export const inject = ['slots', 'locale', 'connection', 'sessions', 'workspaces', 'uiWorkspace']
 
 /** Locale namespace id registered under ctx.locale. */
 export const NS = 'dsh-session-manager'
@@ -2344,6 +2344,23 @@ const compatFail = (error: unknown): CompatResult<never> => {
  * removed it, so the few calls this plugin needs are rebuilt from the new
  * controllers (`ctx.workspaces`, `ctx.uiWorkspace`) and the plugin's own host route.
  */
+interface UiWorkspaceCompat {
+  forkSession(sessionId: string): Promise<string>
+  openSession(sessionId: string): void
+}
+
+/**
+ * Resolve the workspace navigation service lazily. The service is declared in
+ * this plugin's client `inject` list, but resolving on every call also keeps
+ * the API usable across a service restart and gives a clear error when the
+ * host build does not provide it.
+ */
+function requireUiWorkspace(ctx: ClientContext): UiWorkspaceCompat {
+  const uiWorkspace = (ctx as unknown as { get<T>(name: string): T | undefined }).get<UiWorkspaceCompat>('uiWorkspace')
+  if (uiWorkspace === undefined) throw new Error('ui-workspace-unavailable')
+  return uiWorkspace
+}
+
 function createCompatApi(ctx: ClientContext): unknown {
   const workspaces = ctx.workspaces as unknown as {
     list: { getSnapshot(): { items: unknown[]; archivedSessionIds: string[] } }
@@ -2351,9 +2368,6 @@ function createCompatApi(ctx: ClientContext): unknown {
     rename(id: unknown, title: string): Promise<unknown>
     delete(id: unknown): Promise<void>
   }
-  const uiWorkspace = (ctx as unknown as { get<T>(name: string): T }).get<{
-    forkSession(sessionId: string): Promise<string>
-  }>('uiWorkspace')
   const guard = async <T>(run: () => Promise<T>): Promise<CompatResult<T>> => {
     try {
       return compatOk(await run())
@@ -2385,7 +2399,9 @@ function createCompatApi(ctx: ClientContext): unknown {
           events: (body.entries ?? []).map((entry) => ({ event: { type: entry.type, time: entry.time, data: { name: entry.name } } })),
         }
       }),
-      fork: (req: { sessionId: string }) => guard(async () => ({ sessionId: await uiWorkspace.forkSession(req.sessionId) })),
+      fork: (req: { sessionId: string }) => guard(async () => ({
+        sessionId: await requireUiWorkspace(ctx).forkSession(req.sessionId),
+      })),
     },
   }
 }
@@ -2407,7 +2423,7 @@ export function apply(ctx: ClientContext): void {
   const openSessionCompat = (id: string): void => {
     const legacy = (ctx.sessions as unknown as { open?(sessionId: string): void }).open
     if (typeof legacy === 'function') legacy.call(ctx.sessions, id)
-    else ctx.get<{ openSession(sessionId: string): void }>('uiWorkspace').openSession(id)
+    else requireUiWorkspace(ctx).openSession(id)
   }
   const sessions = new Proxy(ctx.sessions, {
     get: (target, key, receiver) => (key === 'open' ? openSessionCompat : Reflect.get(target, key, receiver)),

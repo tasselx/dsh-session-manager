@@ -1,5 +1,9 @@
 ## Unreleased
 
+### 修复
+
+- **0.3 下「新聊天中继续」与「继续会话」报 `uiWorkspace is undefined`**：客户端插件未在 `inject` 中声明 `uiWorkspace`，`createCompatApi` 在 apply 时拿到的是 `undefined`，点击 fork 时抛 `can't access property "forkSession", uiWorkspace is undefined`。现在声明 `uiWorkspace` 依赖，并在每次调用时惰性解析服务（缺失时报明确的 `ui-workspace-unavailable`）。
+
 ### 新增
 
 - **会话搜索**：设置页与抽屉顶部新增搜索框，按标题 / 路径 / 会话 ID 即时过滤（空格分词且全部命中、大小写不敏感）；命中分组自动展开、空分组隐藏，计数显示「匹配 n / 共 m」，Esc 清空。批量全选与批量删除只作用于可见会话，被过滤隐藏的选中项不会被删除
