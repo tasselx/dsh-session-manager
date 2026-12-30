@@ -56,3 +56,13 @@ export interface TrashListResponse {
   /** Maximum entries kept; the oldest overflow is purged automatically. */
   limit: number
 }
+
+/** Fork refusal for an open/unsettled cut (DSH 0.4 uses `session/fork-unavailable`). */
+export function isForkUnavailableCode(code: string): boolean {
+  return code === 'session/fork-unavailable' || code === 'fork-unavailable'
+}
+
+/** Fork refusal when the stored session still requires format migration. */
+export function isForkMigrationRequiredCode(code: string): boolean {
+  return code === 'session/migration-required'
+}

@@ -3,7 +3,7 @@ export declare const name = "dsh-session-manager/client";
 export declare const inject: string[];
 /** Locale namespace id registered under ctx.locale. */
 export declare const NS = "dsh-session-manager";
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
     interface LocaleNamespaceMap {
         /** The session-manager settings-section navigation label. */
         [NS]: 'nav';
@@ -26,3 +26,4 @@ interface ClientContext {
     };
 }
 export {};
+//# sourceMappingURL=index.d.ts.map

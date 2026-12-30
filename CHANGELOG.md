@@ -1,3 +1,28 @@
+## v0.4.0 (2026-12-30)
+
+### 兼容与适配（DSH 0.4.0-rc.2）
+
+- **解除 0.4 安装门禁拦截**：`engines.dsh` 从 `>=0.2.0-rc.1 <0.4.0-0` 调整为 `>=0.2.0-rc.1 <0.5.0-0`（0.4 的 `evaluatePluginCompatibility` 优先按 `engines.dsh` 判定并在不满足时拒绝装载整行，导致宿主路由 404、客户端 bundle 不入 `__DSH_BOOT__`）；`@deepseek-ai/dsh-*` peer 范围追加 `^0.4.0-rc.1`，`react` / `react-dom` peer 兼容 React 19（`^18.2.0 || ^19.0.0`）。
+- **客户端 `inject` 与预取边**：去掉不再使用的 `connection` 依赖，直接使用基于 `ctx.workspaces`、`uiWorkspace` 与自有宿主路由的 `createCompatApi`；`dsh.client.inject` 补齐 `@deepseek-ai/dsh-client-ui-workspace`、`dsh-client-ui-session`、`dsh-client-ui-sidebar`。
+- **类型导入对齐 0.4 包结构**：`WorkspaceId` / `WorkspaceView` / `IWorkspaces` 改从 `@deepseek-ai/dsh-api-workspace-controller/client` 导入，`SessionId` 从 `@deepseek-ai/dsh-session/types` 导入；`SessionListState` / `SessionSummary` 取自 `dsh-api-session-controller/client`，不再通过 `Context['sessions']`（避免与宿主 `sessions` 服务类型合并冲突）；显式引入 `dsh-client-ui-session/client` 的类型合并以恢复 `sessionId`、`useSessions`、`useWorkspaces` 与 `SnapshotSelectorHook` 的精确推导（补 `dsh-client-store` devDependency）。
+
+### 变更
+
+- **归档与取消归档走官方接口**：`workspaceRegistry.archiveSession` 后直接依赖官方持久化与 follow 广播，移除原先直接写 `storageDomain.get('workspace')` 并篡改私有 `registry.state` 的补丁逻辑；`unarchive` 优先调用 `workspaceRegistry.unarchiveSession`（保留无该方法时的 domain 回退）。`archiveSession` 因后台任务等活动拒绝时返回 409 `session-live`。
+- **彻底删除接入 `workspaceRegistry.deleteSession`**：先调用官方删除（停止并释放会话、拿写锁预留 `reserveDeletion`、清理 workspace/archive/pin 引用并广播 `workspace/session-deleted`），再清理回收站目录与原路径残留（无 live agent 占用时）；已移入回收站导致存储侧未知会话（`WorkspaceUnknownSessionError`）按已删除继续清理；父会话仍在的子代理会话返回 409 `session-has-live-parent`。超出 10 条上限的回收站溢出项同步做 best-effort 注册表清理。
+- **工件定位改用公开 `SessionPersistenceSnapshot.location`**：优先取快照 `location.path` 推导会话目录，回退到后端运行时 `locate`；未物化的空白会话不再报 500 `no-artifact-location`，直接归档并记录回收站条目。
+- **压缩阈值适配 0.4**：`agentPresets.resolve` 在 0.4 只返回 `{ id, broken? }`（无 `path`/`trust`），移除读写预设组合文件的路径逻辑；未配置阈值时 `GET` 依次回退到运行中引擎 `live`、`agentPresets.readDocument` YAML 中的 `thresholdRatio`、默认 `0.9`；核心持久化仍由本插件 storage domain + `pre-step` 强制 + 在线引擎替换冻结 `config` 完成。客户端默认占位值改为 `0.9`，压缩说明文案同步更新为 0.4 触发公式与摘要检查点语义。
+
+### 修复
+
+- **新聊天中继续（fork）错误提示**：0.4 的切分不可用错误码为 `session/fork-unavailable`，现同时匹配 `session/fork-unavailable` 与 `fork-unavailable`，并单独提示 `session/migration-required`（需先打开源会话完成格式迁移）。
+- **恢复后列表与本地缓存同步**：恢复会话后从本地 `removed` 记录移除该 id（设置页）并立即更新抽屉的 `archivedSet`，同时刷新 `sessions.refresh()`。
+
+### 构建与测试
+
+- 清理全部指向 Windows `C:/Users/...` 的 `link:` devDependencies，统一改为 npm 版本（`@deepseek-ai/*` 为 `0.4.0-rc.2`），补齐 `react-dom` 并将开发用 React 类型对齐到 19；`tsdown` 的 `neverBundle` 增补 `react/jsx-runtime`。
+- 新增 `vitest.config.ts`（仅匹配 `tests/**/*.test.ts`），`check` 脚本串起 `typecheck`、`vitest`、`build` 与构建后 `node --test tests/engine-threshold.test.mjs`；新增 `parsePresetRatio`、0.4 注册表错误分类与 fork 错误码匹配的单测。
+
 ## v0.3.2 (2026-12-19)
 
 ### 修复

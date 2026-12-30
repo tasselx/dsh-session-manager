@@ -36,17 +36,15 @@ import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-storage-domain'
 // Type-only: brings the ctx.agentPresets service merge into this program.
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
-// Type-only: brings the ctx.loader merge into this program.
-import type {} from '@deepseek-ai/cordis-plugin-loader'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
 import { setEngineThreshold, type CompactionEngine } from './engine-threshold.js'
 import { z } from 'zod'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, rename, rm } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 
 export const name = 'dsh-session-manager'
 /**
@@ -60,7 +58,6 @@ const SCOPED_SERVICES = [
   'sessionPersistence',
   'agents',
   'storageDomain',
-  'loader',
 ]
 
 type StoredHeader = { id: SessionId; cwd?: string }
@@ -81,10 +78,73 @@ function compatHeader(item: unknown): StoredHeader {
   return snapshot.header ?? (item as StoredHeader)
 }
 
-/** `locate` became private (but remains at runtime) in DSH 0.2.0. */
+/** `locate` is omitted from public types in newer DSH (still present on the JSONL backend). */
 function locateSession(ctx: Context, meta: StoredHeader): { path: string } | undefined {
   const persistence = ctx.sessionPersistence as unknown as { locate?(meta: StoredHeader): { path: string } | undefined }
   return persistence.locate?.(meta)
+}
+
+/**
+ * Per-session artifact directory from a list/stat snapshot's public `location`
+ * (DSH 0.4), falling back to the backend's runtime `locate`. Returns undefined
+ * for unmaterialized blank sessions instead of failing the request.
+ */
+function artifactDirFor(ctx: Context, meta: StoredHeader, snapshotItem?: unknown): string | undefined {
+  const location = (snapshotItem as { location?: { path?: unknown } } | undefined)?.location
+  const fromSnapshot = typeof location?.path === 'string' ? location.path : undefined
+  const located = fromSnapshot ?? locateSession(ctx, meta)?.path
+  if (typeof located !== 'string' || located === '') return undefined
+  // JSONL artifacts live at <root>/<cwd-slug>/<sessionId>/session.vN.jsonl[.zstd].
+  return basename(located) === meta.id ? located : dirname(located)
+}
+
+/** Find one stored session's header and artifact directory, if persisted. */
+async function findStoredSession(ctx: Context, id: SessionId): Promise<{ meta?: StoredHeader; dir?: string }> {
+  const items = await ctx.sessionPersistence.list()
+  const item = items.find((entry) => compatHeader(entry).id === id)
+  if (item === undefined) return {}
+  const meta = compatHeader(item)
+  return { meta, dir: artifactDirFor(ctx, meta, item) }
+}
+
+function rpcOrErrorCode(error: unknown): string | undefined {
+  const candidate = error as { rpcError?: { code?: unknown }; code?: unknown } | null | undefined
+  if (typeof candidate?.rpcError?.code === 'string') return candidate.rpcError.code
+  if (typeof candidate?.code === 'string') return candidate.code
+  return undefined
+}
+
+function errorName(error: unknown): string {
+  const name = (error as { name?: unknown } | null | undefined)?.name
+  return typeof name === 'string' ? name : ''
+}
+
+/** Definite miss from the workspace registry (session already gone from disk). */
+export function isUnknownSessionError(error: unknown): boolean {
+  return errorName(error) === 'WorkspaceUnknownSessionError'
+    || rpcOrErrorCode(error) === 'workspace/unknown-session'
+}
+
+/** Session has running work (turn, background job, subagent, etc.). */
+export function isSessionActiveError(error: unknown): boolean {
+  const name = errorName(error)
+  const code = rpcOrErrorCode(error)
+  return name === 'WorkspaceActiveSessionError'
+    || name === 'WorkspaceActiveSessionsError'
+    || code === 'workspace/session-active'
+    || code === 'workspace/sessions-active'
+}
+
+/** Subagent session whose creator session still exists refuses standalone delete. */
+export function isDeleteOriginError(error: unknown): boolean {
+  return errorName(error) === 'WorkspaceSessionDeleteOriginError'
+}
+
+/** Client-safe error label for purge refusals. */
+function refusalErrorCode(error: unknown): string {
+  if (isDeleteOriginError(error)) return 'session-has-live-parent'
+  if (isSessionActiveError(error)) return 'session-live'
+  return rpcOrErrorCode(error) ?? (errorName(error) !== '' ? errorName(error) : 'purge-failed')
 }
 
 const ROUTE_PREFIX = '/dsh-session-manager'
@@ -99,6 +159,8 @@ const SESSION_ID_RE = /^(session-)?[0-9a-fA-F-]+$/
 /** Maximum trash entries kept; the oldest overflow is purged automatically. */
 export const TRASH_LIMIT = 10
 const STATS_EVENT_LIMIT = 5000
+/** Default `thresholdRatio` in DSH 0.4's `dsh-compaction-basic` (0.8 in earlier releases). */
+export const DEFAULT_COMPACTION_RATIO = 0.9
 
 export function openFolderCommand(platform: NodeJS.Platform): string {
   if (platform === 'win32') return 'explorer'
@@ -187,20 +249,6 @@ function parseSessionId(body: unknown): SessionId | undefined {
   return sessionId as SessionId
 }
 
-/**
- * In web mode the official composition disables the root `compaction-basic`
- * entry; the live compaction engine lives inside the agent preset's isolated
- * realm (the preset's `agent.cordis.yml`, in the `compaction` group). The
- * agent-presets service resolves the real file, including system presets that
- * ship with DSH; user preset files are updated line-by-line so comments stay
- * intact, while system preset files remain read-only.
- */
-
-interface ResolvedPresetComposition {
-  path: string
-  trust: 'system' | 'user'
-}
-
 /** Resolve the active default preset through the official agent-presets service. */
 function defaultPresetName(ctx: Context): string {
   const presets = ctx.get('agentPresets') as { defaultId?: unknown }
@@ -210,116 +258,41 @@ function defaultPresetName(ctx: Context): string {
   return presets.defaultId
 }
 
-/** Resolve the real composition path and trust instead of assuming a user path. */
-async function resolvePresetComposition(ctx: Context, name: string): Promise<ResolvedPresetComposition> {
-  const presets = ctx.get('agentPresets') as {
-    resolve(id?: string): Promise<{ path?: unknown; trust?: unknown }>
-  }
-  const preset = await presets.resolve(name)
-  if (typeof preset.path !== 'string' || preset.path.length === 0) {
-    throw new Error(`agent preset composition path unavailable: ${name}`)
-  }
-  if (preset.trust !== 'system' && preset.trust !== 'user') {
-    throw new Error(`agent preset trust unavailable: ${name}`)
-  }
-  return { path: preset.path, trust: preset.trust }
-}
-
-/** Read `thresholdRatio` from the preset's compaction-basic block, if any. */
-function parsePresetRatio(content: string): number | undefined {
+/**
+ * Read `thresholdRatio` from a composition YAML string's `compaction-basic`
+ * entry (either `- id: compaction-basic` in a user preset document or
+ * `- name: '@deepseek-ai/dsh-compaction-basic'` in a package-name entry).
+ */
+export function parsePresetRatio(content: string): number | undefined {
   const lines = content.split(/\r?\n/)
-  const start = lines.findIndex((line) => /^\s*- id: compaction-basic\s*$/.test(line))
-  if (start < 0) return undefined
-  for (let i = start + 1; i < lines.length; i++) {
-    if (/^\s*- id: /.test(lines[i])) break
-    const match = lines[i].match(/^\s*thresholdRatio:\s*([0-9.]+)\s*$/)
-    if (match !== null) return Number(match[1])
+  for (let start = 0; start < lines.length; start++) {
+    if (!/^\s*- (?:id:\s*compaction-basic|name:\s*['"]?@deepseek-ai\/dsh-compaction-basic['"]?)\s*(?:#.*)?$/.test(lines[start])) continue
+    const baseIndent = (lines[start].match(/^\s*/) ?? [''])[0].length
+    for (let i = start + 1; i < lines.length; i++) {
+      const line = lines[i]
+      const indent = (line.match(/^\s*/) ?? [''])[0].length
+      if (line.trim() !== '' && !line.trimStart().startsWith('#') && indent <= baseIndent) break
+      const match = line.match(/^\s*thresholdRatio:\s*([0-9]+(?:\.[0-9]+)?)\s*(?:#.*)?$/)
+      if (match !== null) {
+        const value = Number(match[1])
+        if (Number.isFinite(value)) return value
+      }
+    }
   }
   return undefined
 }
 
 /**
- * Update `thresholdRatio` inside the preset's `- id: compaction-basic` block:
- * reuse the existing `config:`/`thresholdRatio:` lines or insert them with
- * the block's indentation. Existing content and comments stay untouched.
+ * Unarchive one session through the official registry API (durable write,
+ * registry state sync and client follow broadcast). Domain-only fallback for
+ * hosts that predate `unarchiveSession`.
  */
-function upsertPresetRatio(content: string, newline: string, ratio: number): string {
-  const lines = content.split(/\r?\n/)
-  const start = lines.findIndex((line) => /^\s*- id: compaction-basic\s*$/.test(line))
-  if (start < 0) throw new Error('preset compaction-basic entry not found')
-  const indentOf = (line: string): string => (line.match(/^\s*/) ?? [''])[0]
-  const base = indentOf(lines[start])
-  let end = lines.length
-  for (let i = start + 1; i < lines.length; i++) {
-    if (/^\s*- id: /.test(lines[i])) {
-      end = i
-      break
-    }
-  }
-  const configLine = `${base}  config:`
-  const ratioLine = `${base}    thresholdRatio: ${ratio}`
-  let configIdx = -1
-  for (let i = start + 1; i < end; i++) {
-    if (/^\s*config:\s*$/.test(lines[i])) {
-      configIdx = i
-      break
-    }
-  }
-  if (configIdx >= 0) {
-    const configIndent = indentOf(lines[configIdx])
-    let ratioIdx = -1
-    for (let i = configIdx + 1; i < end; i++) {
-      if (/^\s*thresholdRatio:/.test(lines[i])) {
-        ratioIdx = i
-        break
-      }
-      if (indentOf(lines[i]).length <= configIndent.length && /^\S/.test(lines[i])) break
-    }
-    if (ratioIdx >= 0) {
-      lines[ratioIdx] = `${configIndent}  thresholdRatio: ${ratio}`
-    } else {
-      lines.splice(configIdx + 1, 0, `${configIndent}  thresholdRatio: ${ratio}`)
-    }
-  } else {
-    lines.splice(end, 0, configLine, ratioLine)
-  }
-  return lines.join(newline)
-}
-
-/** Read the preset file, atomically write the updated content back. */
-async function writePresetComposition(path: string, ratio: number): Promise<void> {
-  let content: string
-  try {
-    content = await readFile(path, 'utf8')
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    throw new Error(`preset composition file not found: ${path}`)
-  }
-  const newline = content.includes('\r\n') ? '\r\n' : '\n'
-  let next = upsertPresetRatio(content, newline, ratio)
-  if (!next.endsWith(newline)) next += newline
-  const tmp = `${path}.tmp`
-  await writeFile(tmp, next, 'utf8')
-  await rename(tmp, path)
-}
-
-/**
- * Sync the WorkspaceRegistry's private state cache with the durable domain
- * value. There is no public unarchive API; writing the domain directly leaves
- * the registry's cached state stale, so the next archiveSession() call would
- * idempotently skip on the old value. This pokes the private field to keep
- * both in lockstep. Fragile against a DSH upgrade, but the alternative is
- * silent un-archives/archives that disagree with what clients see.
- */
-function syncRegistryState(ctx: Context, next: unknown): void {
-  const registry = ctx.get('workspaceRegistry') as unknown as { state?: unknown } | undefined
-  if (registry !== undefined && 'state' in registry) {
-    registry.state = next
-  }
-}
-
-/** Remove one session id from the workspace archive set through the domain. */
 async function unarchive(ctx: Context, sessionId: SessionId): Promise<void> {
+  const registry = ctx.get('workspaceRegistry') as { unarchiveSession?(id: SessionId): Promise<void> } | undefined
+  if (typeof registry?.unarchiveSession === 'function') {
+    await registry.unarchiveSession(sessionId)
+    return
+  }
   const workspace = ctx.storageDomain.get('workspace')
   if (workspace === undefined) return
   const state = workspace.global.get() as { archivedSessionIds: string[] }
@@ -329,7 +302,6 @@ async function unarchive(ctx: Context, sessionId: SessionId): Promise<void> {
     archivedSessionIds: state.archivedSessionIds.filter((id) => id !== sessionId),
   }
   await workspace.global.set(next)
-  syncRegistryState(ctx, next)
 }
 
 /**
@@ -462,8 +434,7 @@ function setup(ctx: Context): Promise<() => Promise<void>> {
 
         try {
           await withMutationLock(async () => {
-            const headers = (await ctx.sessionPersistence.list()).map(compatHeader)
-            const meta = headers.find((header) => header.id === id)
+            const { meta, dir } = await findStoredSession(ctx, id)
             const agent = ctx.agents.get(id)
             const live = agent !== undefined
 
@@ -472,15 +443,7 @@ function setup(ctx: Context): Promise<() => Promise<void>> {
               return
             }
 
-            let originalPath: string | undefined
-            if (meta !== undefined) {
-              const location = locateSession(ctx, meta)
-              if (location === undefined) {
-                respond(res, 500, { ok: false, error: 'no-artifact-location' })
-                return
-              }
-              originalPath = dirname(location.path)
-            }
+            const originalPath = dir
 
             const workspace = ctx.storageDomain.get('workspace')
             const wasArchived = workspace !== undefined
@@ -492,22 +455,17 @@ function setup(ctx: Context): Promise<() => Promise<void>> {
 
             try {
               failureCode = 'archive-failed'
-              archiveStarted = true
-              await workspaceRegistry(ctx).archiveSession(id)
-              failureCode = 'delete-failed'
-
-              {
-                const currentWorkspace = ctx.storageDomain.get('workspace')
-                if (currentWorkspace !== undefined) {
-                  const current = currentWorkspace.global.get() as { archivedSessionIds: string[] }
-                  if (!current.archivedSessionIds.includes(id)) {
-                    const next = { ...current, archivedSessionIds: [...current.archivedSessionIds, id] }
-                    await currentWorkspace.global.set(next)
-                    syncRegistryState(ctx, next)
-                    ctx.logger.debug(`[dsh-session-manager] patched archived set for ${id} (stale registry cache)`)
-                  }
+              try {
+                await workspaceRegistry(ctx).archiveSession(id)
+              } catch (archiveError) {
+                if (isSessionActiveError(archiveError)) {
+                  respond(res, 409, { ok: false, error: 'session-live' })
+                  return
                 }
+                throw archiveError
               }
+              archiveStarted = true
+              failureCode = 'delete-failed'
 
               if (!live && originalPath !== undefined && existsSync(originalPath)) {
                 await mkdir(trashRoot(), { recursive: true })
@@ -533,6 +491,11 @@ function setup(ctx: Context): Promise<() => Promise<void>> {
               await setEntries(next)
               for (const entry of overflow) {
                 await rm(trashSessionDir(entry.sessionId), { recursive: true, force: true }).catch(() => {})
+                // Overflowed entries never come back from trash; clean any registry reference best-effort.
+                const overflowRegistry = ctx.get('workspaceRegistry') as { deleteSession?(id: SessionId): Promise<unknown> } | undefined
+                if (overflowRegistry?.deleteSession !== undefined && ctx.agents.get(entry.sessionId as SessionId) === undefined) {
+                  await overflowRegistry.deleteSession(entry.sessionId as SessionId).catch(() => {})
+                }
               }
 
               respond(res, 200, { ok: true })
@@ -586,8 +549,7 @@ function setup(ctx: Context): Promise<() => Promise<void>> {
             // No trash entry: this is an archived-but-present session being
             // restored from the "已归档" group. Just un-archive it.
             if (entry === undefined) {
-              const headers = (await ctx.sessionPersistence.list()).map(compatHeader)
-              const meta = headers.find((header) => header.id === id)
+              const { meta } = await findStoredSession(ctx, id)
               const agent = ctx.agents.get(id)
               if (meta === undefined && agent === undefined) {
                 return respond(res, 404, { ok: false, error: 'trash-entry-not-found' })
@@ -631,7 +593,7 @@ function setup(ctx: Context): Promise<() => Promise<void>> {
       },
     })
 
-    // POST /dsh-session-manager/purge — permanently delete the trash entry.
+    // POST /dsh-session-manager/purge — permanently delete a trash entry.
     ctx.webServer.register({
       kind: 'exact',
       path: `${ROUTE_PREFIX}/purge`,
@@ -655,10 +617,31 @@ function setup(ctx: Context): Promise<() => Promise<void>> {
               return
             }
 
-            // Remove the artifact: from the trash if it was moved there, and from
-            // the original location too (a live session's artifact stayed put).
+            // Prefer the official permanent-delete flow: it stops/releases the
+            // session, takes write-lock reservations, removes stored history,
+            // cleans workspace/archive/pin sets, and broadcasts session-deleted.
+            const registry = ctx.get('workspaceRegistry') as { deleteSession?(id: SessionId): Promise<unknown> } | undefined
+            if (typeof registry?.deleteSession === 'function') {
+              try {
+                await registry.deleteSession(id)
+              } catch (error) {
+                // A trashed session's artifact was moved away from the store; a
+                // definite miss from the backend/registry is fine to clean below.
+                if (!isUnknownSessionError(error)) {
+                  ctx.logger.warn(`[dsh-session-manager] permanent delete failed for ${id}:`, error)
+                  const status = isSessionActiveError(error) || isDeleteOriginError(error) ? 409 : 500
+                  return respond(res, status, { ok: false, error: refusalErrorCode(error) })
+                }
+                await unarchive(ctx, id).catch(() => {})
+              }
+            } else {
+              await unarchive(ctx, id)
+            }
+
+            // Remove the artifact: from the trash, plus any leftover original
+            // location only when no live agent owns it.
             await rm(trashSessionDir(id), { recursive: true, force: true })
-            if (entry.originalPath !== undefined) {
+            if (entry.originalPath !== undefined && ctx.agents.get(id) === undefined) {
               await rm(entry.originalPath, { recursive: true, force: true })
             }
             await setEntries(entries.filter((candidate) => candidate.sessionId !== id))
@@ -755,28 +738,34 @@ function setup(ctx: Context): Promise<() => Promise<void>> {
 
     // GET/POST /dsh-session-manager/compaction-threshold — read or update the
     // user-set threshold. The value is persisted in this plugin's storage
-    // domain and written to a user preset's composition file when available.
-    // System preset files are read-only, so they are never modified; the
-    // threshold is still enforced on EVERY session's engine at each step
-    // boundary and survives restarts through the storage domain.
+    // domain, applied to every open engine immediately, and enforced on EVERY
+    // session's engine at each step boundary (survives restarts and preset files
+    // staying read-only).
     ctx.webServer.register({
       kind: 'exact',
       path: `${ROUTE_PREFIX}/compaction-threshold`,
       handler: async (req, res) => {
         if (req.method === 'GET') {
-          // Storage is authoritative once set; before the first save, fall
-          // back to the default preset file so an existing value shows up.
+          // Storage is authoritative once set; before the first save, fall back
+          // to a live engine ratio, then the default preset's YAML document.
           let ratio = configuredThreshold
           if (ratio === null) {
+            ratio = (await liveEngineRatio(ctx)) ?? null
+          }
+          if (ratio === null) {
             try {
-              const name = defaultPresetName(ctx)
-              const preset = await resolvePresetComposition(ctx, name)
-              const content = await readFile(preset.path, 'utf8')
-              ratio = parsePresetRatio(content) ?? 0.8
+              const presets = ctx.get('agentPresets') as
+                | { readDocument?(id: string): Promise<{ content?: unknown }> }
+                | undefined
+              if (presets?.readDocument !== undefined) {
+                const doc = await presets.readDocument(defaultPresetName(ctx))
+                if (typeof doc?.content === 'string') ratio = parsePresetRatio(doc.content) ?? null
+              }
             } catch {
-              ratio = 0.8
+              // Fall back to the engine default below.
             }
           }
+          if (ratio === null) ratio = DEFAULT_COMPACTION_RATIO
           respond(res, 200, { ok: true, ratio, live: await liveEngineRatio(ctx) })
           return
         }
@@ -788,21 +777,13 @@ function setup(ctx: Context): Promise<() => Promise<void>> {
           return respond(res, 400, { ok: false, error: 'bad-request' })
         }
         const ratio = (body as { ratio?: unknown } | null)?.ratio
-        // The engine requires thresholdRatio > retainRatio (default 0.16).
+        // Keep a safe band inside the engine's supported pressure ratios.
         if (typeof ratio !== 'number' || !Number.isFinite(ratio) || ratio < 0.17 || ratio > 0.9) {
           return respond(res, 400, { ok: false, error: 'invalid-ratio' })
         }
         try {
           await withMutationLock(async () => {
             await setConfiguredThreshold(ratio)
-            // DSH >= 0.2.0 presets are declarative config rows without a
-            // composition file; only write through when a user file exists.
-            try {
-              const preset = await resolvePresetComposition(ctx, defaultPresetName(ctx))
-              if (preset.trust !== 'system') await writePresetComposition(preset.path, ratio)
-            } catch (error) {
-              ctx.logger.debug('[dsh-session-manager] preset file not updated:', error)
-            }
             const applied = await applyThresholdToLiveAgents(ctx, ratio)
             respond(res, 200, { ok: true, ...applied, live: await liveEngineRatio(ctx) })
           })
@@ -833,12 +814,7 @@ function setup(ctx: Context): Promise<() => Promise<void>> {
         try {
           // Prefer the live artifact location; fall back to the trash entry.
           let dir: string | undefined
-          const headers = (await ctx.sessionPersistence.list()).map(compatHeader)
-          const meta = headers.find((header) => header.id === id)
-          if (meta !== undefined) {
-            const location = locateSession(ctx, meta)
-            if (location !== undefined) dir = dirname(location.path)
-          }
+          dir = (await findStoredSession(ctx, id)).dir
           if (dir === undefined || !existsSync(dir)) {
             const entry = getEntries().find((candidate) => candidate.sessionId === id)
             if (entry?.originalPath !== undefined && existsSync(entry.originalPath)) {

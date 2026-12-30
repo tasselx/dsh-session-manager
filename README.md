@@ -24,14 +24,14 @@
 - **会话搜索**：设置页与抽屉顶部都有搜索框，按标题 / 路径 / 会话 ID 即时过滤（空格分词、全部命中、大小写不敏感）；命中分组自动展开、无命中的分组隐藏，计数显示「匹配 n / 共 m」，Esc 清空。批量全选与批量删除只作用于当前可见的会话
 - **工作区内折叠**：某个工作区的会话超过 **5 条**时默认只显示前 5 条，点组头或列表末尾的「展开其余 N 条」展开，选择会持久化（`dsh.session-expanded.v1`）；搜索时命中项自动全部展开。组头仍是拖拽排序手柄——轻点展开/折叠、拖动排序，位移超过 4px 才进入拖拽
 - **窄屏布局**：≤720px 时设置页的会话行改为单列（标题一行、动作另起一行右对齐），行动作收敛为「继续会话」+「更多」菜单；对话顶部的「对话管理 / 删除本对话」收成 32px 图标按钮，把顶部空间让回官方的**团队 / 智能体**选择栏。桌面与横屏布局保持不变
-- **上下文压缩阈值**（通用设置）：设置对话上下文用到模型窗口（100 万 token）的多少比例时自动压缩（17%–90%），每次压缩保留最近 16% 原文；**对所有 Agent 预设的会话统一生效**（保存即时 + 持久化 + 重启自动应用）
-- 删除限制：仅禁止删除「正在思考」的会话；当前打开的会话（空闲）可删除
-- 子代理（subagent）会话支持删除（非运行中）：即使主会话已删除、子代理成为「孤儿」，也能在会话管理中直接清理
+- **上下文压缩阈值**（通用设置）：设置对话上下文用到模型窗口的多少比例时自动压缩（17%–90%，0.4 默认 90%，触发点同时受 `headroomTokens` 上限约束），压缩把早期上下文折叠为摘要检查点并引用近期对话；**对所有 Agent 预设的会话统一生效**（保存即时 + 持久化 + 重启自动应用）
+- 删除限制：禁止删除正在思考或仍有活动后台任务的会话（返回 `session-live`）；当前打开但空闲且无活动任务的会话可删除
+- 子代理（subagent）会话：父会话已不存在的孤儿会话可直接彻底清理；父会话仍在的子代理会话由 DSH 0.4 官方删除保护拒绝单独清除（返回 `session-has-live-parent`）
 - 中英文界面自适应（跟随页面语言）
 
 ## 安装
 
-### 从 Release（推荐，适配 DSH 0.2.0 及以后 / 0.3.x）
+### 从 Release（推荐，适配 DSH 0.2.0 / 0.3.x / 0.4.0-rc.x）
 
 ```sh
 dsh plugin --profile web add https://github.com/tasselx/dsh-session-manager/releases/latest/download/dsh-session-manager.tgz
@@ -64,7 +64,7 @@ dsh plugin --profile web add /absolute/path/to/dsh-session-manager
 
 ```sh
 pnpm pack
-dsh plugin --profile web add /absolute/path/to/dsh-session-manager-0.2.2.tgz
+dsh plugin --profile web add /absolute/path/to/dsh-session-manager-0.4.0.tgz
 ```
 
 安装完成后**重启** `dsh web`（host 插件与客户端 bundle 需要重启加载）。
@@ -142,12 +142,12 @@ dsh plugin --profile web add /absolute/path/to/dsh-session-manager-0.2.2.tgz
 
 ## 兼容性
 
-当前版本在 DSH `0.2.0-rc.2` 与 `0.3.0-rc.1` 上实测通过（安装、Web 会话管理页、`/dsh-session-manager/trash`）；`package.json` 声明 `engines.dsh: >=0.2.0-rc.1 <0.4.0-0`，`0.2.2-rc.5` 只核对了版本范围满足、未单独运行。依赖 `settings.section` / `settings.general.item` / `conversation.session.header.utilities` 插槽与 `ctx.sessionPersistence` / `ctx.workspaceRegistry` / `ctx.agents` / `ctx.storageDomain` / `ctx.agentPresets` 服务；DSH 0.3 不再随宿主附带 `@deepseek-ai/dsh-scope`，该 peer 已标为可选。DSH 版本升级后如插槽或服务 API 变化，需要同步适配。
+当前版本在 DSH `0.4.0-rc.2` 上实测通过（免豁免安装、宿主路由 `/dsh-session-manager/trash`、软删/恢复/彻底删除、归档恢复、统计与压缩阈值读写、客户端 bundle 入图）；更早版本在 `0.2.0-rc.2` 与 `0.3.0-rc.1` 实测过。`package.json` 声明 `engines.dsh: >=0.2.0-rc.1 <0.5.0-0`。依赖 `settings.section` / `settings.general.item` / `conversation.session.header.utilities` 插槽与 `ctx.sessionPersistence` / `ctx.workspaceRegistry` / `ctx.agents` / `ctx.storageDomain` / `ctx.agentPresets` 服务；DSH 0.3 起不再随宿主附带 `@deepseek-ai/dsh-scope`，该 peer 已标为可选。DSH 0.4 下取消归档走官方 `workspaceRegistry.unarchiveSession`，彻底删除走官方 `workspaceRegistry.deleteSession`，工件路径读取公开的 `SessionPersistenceSnapshot.location`。
 
 ## 开发
 
 ```sh
-pnpm install        # 安装依赖（@deepseek-ai 系列为 link 本地开发依赖）
+pnpm install        # 安装 npm 开发依赖（@deepseek-ai 系列固定 0.4.0-rc.2 用于本地类型检查）
 pnpm run check      # typecheck + test + build
 pnpm run pack:release  # 生成固定文件名 dsh-session-manager.tgz
 ```
