@@ -516,4 +516,77 @@ describe('trash data-safety route regressions', () => {
     expect(h.readPayload(extraDir)).toBe('EXTRA-0.2')
     expect(h.wsState.archivedSessionIds).not.toContain(extra)
   })
+
+  it.each(['0.4', '0.2'] as const)(
+    're-delete with both trash copy and recreated original returns 409 without overwriting either (%s path)',
+    async (style) => {
+      const h = await boot(style)
+      const del = h.routes.get(DELETE_ROUTE)!
+      const restore = h.routes.get(RESTORE_ROUTE)!
+      const id = 'session-00000000-0000-0000-0000-00000000a001'
+      // 1. Create session A with `first copy` and soft-delete it.
+      const orig = h.writeSession(id, 'first copy')
+      expect((await invoke(del, 'POST', { sessionId: id })).status).toBe(200)
+      expect(existsSync(orig)).toBe(false)
+      expect(h.readPayload(h.trashDir(id))).toBe('first copy')
+      // 2. Recreate the same session id at its original directory with different content.
+      h.writeDir(orig, 'new copy')
+      // 3. Default restore refuses with 409 and preserves both (reviewer's precondition).
+      expect((await invoke(restore, 'POST', { sessionId: id })).status).toBe(409)
+      // 4. Re-deleting A must now ALSO refuse with 409 and never overwrite `first copy`.
+      const archiveCallsBefore = h.calls.archive.length
+      const r = await invoke(del, 'POST', { sessionId: id })
+      expect(r.status).toBe(409)
+      expect(r.body).toMatchObject({ ok: false, error: 'trash-path-conflict' })
+      expect(h.readPayload(h.trashDir(id))).toBe('first copy')
+      expect(h.readPayload(orig)).toBe('new copy')
+      expect(h.calls.archive.length).toBe(archiveCallsBefore)
+      const trash = await invoke(h.routes.get(TRASH_ROUTE)!, 'GET')
+      expect((trash.body.entries as TrashEntry[]).map((entry) => entry.sessionId)).toEqual([id])
+      expect(h.wsState.archivedSessionIds).toContain(id)
+    },
+  )
+
+  it.each(['0.4', '0.2'] as const)(
+    're-delete with only an existing trash copy is idempotent 200 even when trash is full (%s path)',
+    async (style) => {
+      const h = await boot(style)
+      const del = h.routes.get(DELETE_ROUTE)!
+      const id = 'session-00000000-0000-0000-0000-00000000b001'
+      const orig = h.writeSession(id, 'only-trash-copy')
+      expect((await invoke(del, 'POST', { sessionId: id })).status).toBe(200)
+      // Fill the remaining slots up to TRASH_LIMIT with other sessions.
+      for (let n = 1; n < TRASH_LIMIT; n++) {
+        const sid = `session-00000000-0000-0000-0000-0000000004${String(n).padStart(2, '0')}`
+        h.writeSession(sid, `OTHER-${n}`)
+        expect((await invoke(del, 'POST', { sessionId: sid })).status).toBe(200)
+      }
+      expect(existsSync(orig)).toBe(false)
+      const archiveCallsBefore = h.calls.archive.length
+      const r = await invoke(del, 'POST', { sessionId: id })
+      expect(r.status).toBe(200)
+      expect(r.body.ok).toBe(true)
+      expect(h.readPayload(h.trashDir(id))).toBe('only-trash-copy')
+      expect(h.calls.archive.length).toBe(archiveCallsBefore)
+      const trash = await invoke(h.routes.get(TRASH_ROUTE)!, 'GET')
+      expect((trash.body.entries as TrashEntry[])).toHaveLength(TRASH_LIMIT)
+    },
+  )
+
+  it('re-delete also refuses when entry.originalPath holds files not listed by persistence', async () => {
+    const h = await boot('0.4')
+    const del = h.routes.get(DELETE_ROUTE)!
+    const id = 'session-00000000-0000-0000-0000-00000000b0ff'
+    const orig = h.writeSession(id, 'first copy')
+    expect((await invoke(del, 'POST', { sessionId: id })).status).toBe(200)
+    // Recreate originalPath on disk without a generation log (e.g. partial write in progress).
+    mkdirSync(orig, { recursive: true })
+    writeFileSync(join(orig, 'NEW_MARKER.txt'), 'unlisted new content', 'utf8')
+
+    const r = await invoke(del, 'POST', { sessionId: id })
+    expect(r.status).toBe(409)
+    expect(r.body.error).toBe('trash-path-conflict')
+    expect(h.readPayload(h.trashDir(id))).toBe('first copy')
+    expect(readFileSync(join(orig, 'NEW_MARKER.txt'), 'utf8')).toBe('unlisted new content')
+  })
 })

@@ -455,16 +455,32 @@ export function setup(ctx: Context): Promise<() => Promise<void>> {
             }
 
             const trashPath = trashSessionDir(id)
-            if (existingIndex < 0 && existsSync(trashPath)) {
-              // Never rm an untracked directory that happens to share the id path.
+            const { meta, dir: resolvedDir } = await findStoredSession(ctx, id)
+            let originalPath = (existingIndex >= 0 ? entries[existingIndex]?.originalPath : undefined) ?? resolvedDir
+            const live = agent !== undefined
+            const trashHasCopy = existsSync(trashPath)
+            // Check the same on-disk path /restore would use (entry.originalPath
+            // when already tracked), not only what sessionPersistence.list() sees.
+            const origExists = originalPath !== undefined && existsSync(originalPath)
+
+            // Re-delete safety inside the mutation lock, BEFORE any archive or
+            // move — never rm an existing trash copy to make room:
+            // - Both a trash copy and an original directory exist -> 409.
+            // - Only an already-tracked trash copy exists -> idempotent 200.
+            if (trashHasCopy && origExists) {
+              ctx.logger.info?.(`[dsh-session-manager] delete ${id} refused: both trash copy and original path exist`)
               respond(res, 409, { ok: false, error: 'trash-path-conflict' })
               return
             }
-
-            const { meta, dir } = await findStoredSession(ctx, id)
-            const live = agent !== undefined
-
-            const originalPath = dir
+            if (trashHasCopy && !origExists) {
+              if (existingIndex >= 0) {
+                respond(res, 200, { ok: true })
+                return
+              }
+              // Untracked leftover directory on disk (no trash entry): never adopt or rm it.
+              respond(res, 409, { ok: false, error: 'trash-path-conflict' })
+              return
+            }
 
             const workspace = ctx.storageDomain.get('workspace')
             const wasArchived = workspace !== undefined
@@ -487,12 +503,10 @@ export function setup(ctx: Context): Promise<() => Promise<void>> {
               archiveStarted = true
               failureCode = 'delete-failed'
 
-              if (!live && originalPath !== undefined && existsSync(originalPath)) {
+              if (!live && resolvedDir !== undefined && existsSync(resolvedDir)) {
                 await mkdir(trashRoot(), { recursive: true })
-                if (existingIndex >= 0) {
-                  await rm(trashPath, { recursive: true, force: true })
-                }
-                await rename(originalPath, trashPath)
+                await rename(resolvedDir, trashPath)
+                originalPath = resolvedDir
                 artifactMoved = true
                 ctx.logger.debug(`[dsh-session-manager] moved ${id} artifact to trash`)
               }
