@@ -10,8 +10,16 @@
 
 ### 兼容
 
-- **适配 DSH 0.2.0 与 0.3.0-rc.1**：`package.json` 新增 `engines.dsh: >=0.2.0-rc.1 <0.4.0-0`（DSH 两侧都优先按 `engines.dsh` 判定，0.3 的安装门不再把本插件判为不兼容而要求逐版本豁免）；六个 `@deepseek-ai/dsh-*` peer 范围追加 `|| ^0.3.0-rc.1`；0.3 不再随宿主附带 `@deepseek-ai/dsh-scope`，该 peer 标为可选。
+- **适配 DSH 0.4.0-rc.2**：`engines.dsh` 放宽为 `>=0.2.0-rc.1 <0.5.0-0`，`@deepseek-ai/dsh-*` peer 范围追加 `|| ^0.4.0-rc.2`，开发依赖固定为 `0.4.0-rc.2`；适配宿主 0.4 的破坏性变更：
+  - 会话位置优先读取 `sessionPersistence.list()` 快照的官方 `location.path`，旧版回退私有 `locate`；无文件产物的后端（如 SQLite）软删除不再因缺少路径返回 500，回收站条目仍可记录。
+  - 归档改走 `workspaceRegistry.archiveSession(id, { stopActivity: true })`；恢复改走公开的 `unarchiveSession(id)`，不再写私有 `state`（仅在缺少公开 API 的旧宿主保留回退）。
+  - 彻底删除时清理回收站条目并取消归档标记；对无文件产物的条目调用公开的 `deleteSession(id)` 清除持久化记录（需后端的 `capabilities().delete` 为 true，默认 JSONL 后端支持），`WorkspaceUnknownSessionError` 视为已清理。DSH 0.4.0-rc.2 的 SQLite 后端不支持删除，此类条目会返回错误并保留回收站记录供恢复。
+  - 压缩阈值：DSH 0.4 的压缩引擎配置被深度冻结，改为替换引擎实例的 `config` 引用并校验写入结果；默认预设不再暴露文件路径，当前值改读官方 `agentPresets.readDocument()`，预设文件写入仅在旧宿主生效。
+  - 客户端会话状态点改读官方 `useSessionStatus`（`running` / `pendingInteraction` / `completionUnread`），绿色完成提醒通过官方 `uiSession:sessionStatus` 的 `mark` 清除；旧宿主保留 `SessionSummary` 字段与私有标记回退。
+  - 新增 `src/client/status.ts` 纯函数模块与 `tests/dsh04-compat.test.ts`（24 项回归测试）。
+- **适配 DSH 0.2.0 与 0.3.0-rc.1**：六个 `@deepseek-ai/dsh-*` peer 范围追加 `|| ^0.3.0-rc.1`；0.3 不再随宿主附带 `@deepseek-ai/dsh-scope`，该 peer 标为可选（0.3 的安装门兼容范围已由上面的 0.4 适配统一放宽）。
 - 实测：同一份候选包在 DSH `0.2.0-rc.2` 与 `0.3.0-rc.1` 的隔离环境中安装（无需 `allow-version`）、Web 会话管理页加载、`/dsh-session-manager/trash` 均正常；`0.2.2-rc.5` 只确认版本范围满足，未单独运行。
+- 0.4 适配的验证范围：仓库内以 DSH `0.4.0-rc.2` 依赖运行 `pnpm typecheck`、`pnpm test`（3 个文件 44 项全部通过）与 `pnpm build`；本次未重启或加载宿主，DSH 0.4.0-rc.2 隔离环境中的安装、Web 页面与删除/恢复/彻底删除实测尚未执行。旧版 0.2/0.3 回退分支同样未在本次重新运行。
 
 ## v0.2.2 (2026-08-20)
 
