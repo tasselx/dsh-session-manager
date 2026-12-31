@@ -11,7 +11,10 @@
  */
 import type { SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots'
 import type { CompatApi, CompatResult, HistoryEntry, ISessions, IWorkspaces, SessionListState, SessionStoreService, SessionSummary, SlotRegistry, WorkspaceListState } from './compat.ts'
-import type { SessionId } from '@deepseek-ai/dsh-api-remotes/client'
+import type { WorkspaceId, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
+// Type-only: merges SessionStandardProps.sessionId and GlobalStandardProps.useSessions.
+import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 // Type-only: brings the `settings.section` SlotMap declaration into this program.
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 // Type-only: brings the `sidebar.footer.action` SlotMap declaration into this program.
@@ -24,8 +27,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-session-title/client'
 // Type-only: brings the connection/remote merges and shared wire types.
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
-import type { SessionId as WireSessionId } from '@deepseek-ai/dsh-api-remotes/client'
-import type { WorkspaceView } from '@deepseek-ai/dsh-api-remotes/client'
+import type { SessionId as WireSessionId } from '@deepseek-ai/dsh-session/types'
 import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
 import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
 import { createElement, Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ChangeEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactElement } from 'react'
@@ -40,6 +42,8 @@ import {
   RESTORE_ROUTE,
   STATS_ROUTE,
   TRASH_ROUTE,
+  isForkMigrationRequiredCode,
+  isForkUnavailableCode,
   type ActionResultResponse,
   type TrashEntry,
   type TrashListResponse,
@@ -50,12 +54,12 @@ const TrashIcon = ((primitives as Record<string, unknown>).IconTrashOutline16
   ?? (primitives as Record<string, unknown>).IconTrashOutlineRegular) as (props: { size?: number }) => ReactElement
 
 export const name = 'dsh-session-manager/client'
-export const inject = ['slots', 'locale', 'connection', 'sessions', 'workspaces']
+export const inject = ['slots', 'locale', 'sessions', 'workspaces', 'uiWorkspace']
 
 /** Locale namespace id registered under ctx.locale. */
 export const NS = 'dsh-session-manager'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** The session-manager settings-section navigation label. */
     [NS]: 'nav'
@@ -178,6 +182,24 @@ function saveRemoved(removed: ReadonlySet<string>): void {
     window.localStorage.setItem(REMOVED_KEY, JSON.stringify([...removed]))
   } catch {
     // Storage unavailable: in-memory filtering still works for this session.
+  }
+}
+
+/** Human-readable suffix for host action error codes (includes its own parens/space). */
+function actionErrorSuffix(code: string, strings: ReturnType<typeof stringsOf>): string {
+  switch (code) {
+    case 'session-live':
+      return strings.liveError
+    case 'session-not-found':
+      return strings.notFoundError
+    case 'trash-full':
+      return strings.trashFullSuffix
+    case 'restore-conflict':
+      return strings.restoreConflictSuffix
+    case 'session-has-live-parent':
+      return strings.hasLiveParentSuffix
+    default:
+      return code !== '' ? ` (${code})` : ''
   }
 }
 
@@ -1190,12 +1212,18 @@ function stringsOf() {
         failed: '删除会话「{title}」失败',
         liveError: '（会话正在使用中，请先停止后再删）',
         notFoundError: '（会话不存在或已被删除）',
+        trashFullSuffix: '（回收站已满，请先恢复或清理回收站后再删）',
+        trashFullShort: '回收站已满',
+        restoreConflictSuffix: '（原位置已存在同名目录，双方文件与回收站记录均已保留）',
+        hasLiveParentSuffix: '（父会话仍存在，子代理会话需随父会话一起删除）',
+        restoreConflictPrompt: '会话「{title}」的原位置已存在同名目录，双方文件和回收站记录都已保留。\n\n点「确定」：用回收站中的副本覆盖原位置。\n点「取消」：保持现状不动（若想保留原位置、丢弃回收站副本，可在回收站点「彻底删除」）。',
+        batchTrashFullConfirmNote: '\n（回收站目前只剩 {free} 个空位，选中的 {count} 项超出空位；超出的会话会留在原处并计入失败，不会挤掉已有记录。）',
         running: '运行中',
         archived: '已归档',
         archivedGroup: '已归档会话',
         archivedHint: '已归档会话删除后移入回收站；这里只是归档状态（侧边栏隐藏）。',
         trashGroup: '回收站',
-        trashHint: '保留最近 {limit} 条已删除会话，超出后最早的一条会被自动彻底删除。',
+        trashHint: '最多保留 {limit} 条已删除会话。回收站满后新的删除会被拒绝，不会自动清除已有记录。',
         trashEmpty: '回收站为空。',
         trashLoadFailed: '回收站加载失败',
         restore: '恢复',
@@ -1222,6 +1250,7 @@ function stringsOf() {
         fork: '新聊天中继续',
         forkFailed: '创建子会话失败',
         forkUnavailable: '当前回合尚未结束，无法在此处切分',
+        forkMigrationRequired: '源会话格式需要先迁移：请先打开一次该会话完成迁移后再继续',
         more: '更多',
         batchDelete: '批量删除',
         batchDeleteConfirm: '确定删除选中的 {count} 个会话吗？它们会移入回收站，可在「回收站」中恢复或彻底删除。',
@@ -1266,7 +1295,7 @@ function stringsOf() {
         workspaceDelete: '删除',
         workspaceDeleteConfirm: '将把「{title}」从工作区列表中移除。文件夹与会话记录会保留，其会话将显示在「未分组」下。',
         compactionThresholdTitle: '上下文压缩阈值',
-        compactionThresholdDesc: '对话上下文用到该比例时自动压缩（最低 17%）。每次压缩会保留最近 16% 的原文，其余折叠为摘要。对所有会话（任意 Agent 预设）生效：保存后立即生效并持久化，重启后自动应用。',
+        compactionThresholdDesc: '对话上下文达到该比例时自动压缩（17%–90%，默认 90%，实际触发还受上下文余量 headroomTokens 上限约束）。压缩会把早期对话折叠为摘要检查点并引用近期对话。对所有会话（任意 Agent 预设）生效：保存后立即生效并持久化，重启后自动应用。',
         compactionSave: '保存',
         compactionSaved: '已保存',
         compactionSaveFailed: '保存失败',
@@ -1288,12 +1317,18 @@ function stringsOf() {
         failed: 'Failed to delete session "{title}"',
         liveError: ' (session is in use; stop it before deleting)',
         notFoundError: ' (session does not exist or was already deleted)',
+        trashFullSuffix: ' (trash is full; restore or clean up items in Trash before deleting more)',
+        trashFullShort: 'trash is full',
+        restoreConflictSuffix: ' (original location already exists; both copies and the trash entry were kept)',
+        hasLiveParentSuffix: ' (subagent session cannot be deleted while its parent session exists)',
+        restoreConflictPrompt: 'An item already exists at the original location of "{title}"; both copies and the trash entry were kept.\n\nClick OK to overwrite the original location with the trash copy.\nClick Cancel to keep everything unchanged (to discard only the trash copy and keep the original, use "Delete permanently" in Trash).',
+        batchTrashFullConfirmNote: '\n(Trash currently has only {free} free slots for {count} selected sessions. Items beyond capacity stay where they are and are reported as failed — existing trash items are never evicted.)',
         running: 'running',
         archived: 'archived',
         archivedGroup: 'Archived sessions',
         archivedHint: 'Deleting an archived session moves it to the trash; this list is just the archived (sidebar-hidden) state.',
         trashGroup: 'Trash',
-        trashHint: 'Keeps the most recent {limit} deleted sessions; the oldest one is purged automatically when the limit is exceeded.',
+        trashHint: 'Keeps up to {limit} deleted sessions. When full, new deletions are refused — existing items are never removed automatically.',
         trashEmpty: 'The trash is empty.',
         trashLoadFailed: 'Failed to load the trash',
         restore: 'Restore',
@@ -1320,6 +1355,7 @@ function stringsOf() {
         fork: 'Continue in new chat',
         forkFailed: 'Failed to fork session',
         forkUnavailable: 'the current turn is still open; it cannot be forked here',
+        forkMigrationRequired: 'the source session must be migrated first: open it once to finish migration, then retry',
         more: 'More',
         batchDelete: 'Delete selected',
         batchDeleteConfirm: 'Delete the {count} selected sessions? They move to the trash, where you can restore or permanently delete them.',
@@ -1364,7 +1400,7 @@ function stringsOf() {
         workspaceDelete: 'Delete',
         workspaceDeleteConfirm: 'This removes "{title}" from the workspace list. The folder and session logs will be kept. Its sessions will appear under Ungrouped.',
         compactionThresholdTitle: 'Context compaction threshold',
-        compactionThresholdDesc: 'Compacts automatically when the conversation context reaches this fraction of the 1M-token model window (minimum 17%). Each compaction keeps the most recent 16% verbatim and folds the rest into a summary. Applies to ALL sessions (any agent preset): effective immediately on save, persisted, and re-applied automatically after a restart.',
+        compactionThresholdDesc: 'Compacts automatically when context reaches this fraction of the model window (17%–90%, default 90%; the trigger is also capped by headroomTokens). Compaction folds older context into a checkpoint summary with recent dialogue quoted. Applies to ALL sessions (any agent preset): effective immediately on save, persisted, and re-applied automatically after a restart.',
         compactionSave: 'Save',
         compactionSaved: 'Saved',
         compactionSaveFailed: 'Save failed',
@@ -1766,6 +1802,16 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
     })
   }, [])
 
+  const unmarkRemoved = useCallback((sessionId: string): void => {
+    setRemoved((previous) => {
+      if (!previous.has(sessionId)) return previous
+      const next = new Set(previous)
+      next.delete(sessionId)
+      saveRemoved(next)
+      return next
+    })
+  }, [])
+
   const handleDelete = useCallback(async (sessionId: string, title: string): Promise<void> => {
     if (!window.confirm(strings.confirm.replace('{title}', title))) return
     saveTitle(sessionId, title)
@@ -1787,9 +1833,7 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
       void (sessions as unknown as { refresh?: () => Promise<unknown> }).refresh?.()
     } catch (error) {
       const code = error instanceof Error ? error.message : ''
-      const friendly = code === 'session-live' ? strings.liveError : code === 'session-not-found' ? strings.notFoundError : ''
-      const suffix = friendly !== '' ? friendly : code !== '' ? ` (${code})` : ''
-      showNotice({ kind: 'error', text: strings.failed.replace('{title}', title) + suffix })
+      showNotice({ kind: 'error', text: strings.failed.replace('{title}', title) + actionErrorSuffix(code, strings) })
     } finally {
       setBusyId(null)
     }
@@ -1821,12 +1865,20 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
     // operator's back.
     const ids = selectedAmong(selectedIds, batchSelectable)
     if (ids.length === 0) return
-    if (!window.confirm(strings.batchDeleteConfirm.replace('{count}', String(ids.length)))) return
+    const freeSlots = Math.max(0, trashLimit - (trash?.length ?? 0))
+    let confirmText = strings.batchDeleteConfirm.replace('{count}', String(ids.length))
+    if (ids.length > freeSlots) {
+      confirmText += strings.batchTrashFullConfirmNote
+        .replace('{free}', String(freeSlots))
+        .replace('{count}', String(ids.length))
+    }
+    if (!window.confirm(confirmText)) return
     setNotice(null)
     let okCount = 0
     let failCount = 0
     const failedTitles: string[] = []
-    for (const sessionId of ids) {
+    for (let i = 0; i < ids.length; i++) {
+      const sessionId = ids[i]
       const title = list.byId[sessionId as SessionId]?.displayTitle ?? sessionId
       saveTitle(sessionId, title)
       try {
@@ -1841,8 +1893,18 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
       } catch (error) {
         failCount += 1
         const code = error instanceof Error ? error.message : ''
-        const friendly = code === 'session-live' ? strings.liveError : code === 'session-not-found' ? strings.notFoundError : ''
-        failedTitles.push(friendly !== '' ? `${title} (${friendly})` : code !== '' ? `${title} (${code})` : title)
+        failedTitles.push(`${title}${actionErrorSuffix(code, strings)}`)
+        if (code === 'trash-full') {
+          // Trash is full; the host refuses without evicting anything. Stop
+          // issuing further requests and report the remaining items honestly.
+          for (let j = i + 1; j < ids.length; j++) {
+            const restId = ids[j]
+            const restTitle = list.byId[restId as SessionId]?.displayTitle ?? restId
+            failedTitles.push(`${restTitle}${actionErrorSuffix('trash-full', strings)}`)
+          }
+          failCount = ids.length - okCount
+          break
+        }
       }
     }
     setSelectedIds(new Set())
@@ -1856,32 +1918,43 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
     }
     // Same as single delete: drop deleted sessions from the retained summaries.
     void (sessions as unknown as { refresh?: () => Promise<unknown> }).refresh?.()
-  }, [selectedIds, batchSelectable, strings, list.byId, loadTrash, showNotice, sessions])
+  }, [selectedIds, batchSelectable, strings, list.byId, trash, trashLimit, loadTrash, showNotice, sessions])
 
   const handleRestore = useCallback(async (sessionId: string, title: string): Promise<void> => {
     if (!window.confirm(strings.restoreConfirm.replace('{title}', title))) return
     setBusyId(sessionId)
     setNotice(null)
     try {
-      const response = await fetch(RESTORE_ROUTE, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ sessionId }),
-      })
-      const data = (await response.json().catch(() => ({}))) as ActionResultResponse
-      if (!response.ok || data.ok !== true) throw new Error(data.error ?? `HTTP ${response.status}`)
+      const sendRestore = async (resolution?: 'keep-trash'): Promise<{ ok: boolean; code: string }> => {
+        const response = await fetch(RESTORE_ROUTE, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(resolution === undefined ? { sessionId } : { sessionId, resolution }),
+        })
+        const data = (await response.json().catch(() => ({}))) as ActionResultResponse
+        return response.ok && data.ok === true ? { ok: true, code: '' } : { ok: false, code: data.error ?? `HTTP ${response.status}` }
+      }
+      let outcome = await sendRestore()
+      if (!outcome.ok && outcome.code === 'restore-conflict') {
+        if (!window.confirm(strings.restoreConflictPrompt.replace('{title}', title))) {
+          await loadTrash()
+          return
+        }
+        outcome = await sendRestore('keep-trash')
+      }
+      if (!outcome.ok) throw new Error(outcome.code)
       await loadTrash()
       showNotice({ kind: 'ok', text: strings.restored.replace('{title}', title) })
       // Re-pull the list so a restored session re-enters the client mirror.
       void (sessions as unknown as { refresh?: () => Promise<unknown> }).refresh?.()
+      unmarkRemoved(sessionId)
     } catch (error) {
       const code = error instanceof Error ? error.message : ''
-      const suffix = code !== '' ? ` (${code})` : ''
-      showNotice({ kind: 'error', text: strings.restoreFailed.replace('{title}', title) + suffix })
+      showNotice({ kind: 'error', text: strings.restoreFailed.replace('{title}', title) + actionErrorSuffix(code, strings) })
     } finally {
       setBusyId(null)
     }
-  }, [strings, loadTrash, showNotice, sessions])
+  }, [strings, loadTrash, showNotice, sessions, unmarkRemoved])
 
   const handlePurge = useCallback(async (sessionId: string, title: string): Promise<void> => {
     if (!window.confirm(strings.purgeConfirm.replace('{title}', title))) return
@@ -1966,7 +2039,9 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
       close()
     } catch (error) {
       const code = error instanceof Error ? error.message : ''
-      const friendly = code === 'fork-unavailable' ? strings.forkUnavailable : ''
+      const friendly = isForkUnavailableCode(code)
+        ? strings.forkUnavailable
+        : isForkMigrationRequiredCode(code) ? strings.forkMigrationRequired : ''
       const suffix = friendly !== '' ? ` (${friendly})` : code !== '' ? ` (${code})` : ''
       showNotice({ kind: 'error', text: strings.forkFailed + suffix })
     } finally {
@@ -2340,20 +2415,34 @@ const compatFail = (error: unknown): CompatResult<never> => {
 }
 
 /**
- * Wire client. DSH 0.1.x exposes it as `ctx.get('connection').api`; DSH >= 0.2.0
- * removed it, so the few calls this plugin needs are rebuilt from the new
- * controllers (`ctx.workspaces`, `ctx.uiWorkspace`) and the plugin's own host route.
+ * Wire client. DSH >= 0.2.0 removed `connection.api`; the calls this plugin
+ * needs are built from the official controllers (`ctx.workspaces`,
+ * `ctx.uiWorkspace`) and the plugin's own host routes.
  */
-function createCompatApi(ctx: ClientContext): unknown {
+interface UiWorkspaceCompat {
+  forkSession(sessionId: SessionId): Promise<SessionId>
+  openSession(target: SessionId): void
+}
+
+/**
+ * Resolve the workspace navigation service lazily. The service is declared in
+ * this plugin's client `inject` list, but resolving on every call also keeps
+ * the API usable across a service restart and gives a clear error when the
+ * host build does not provide it.
+ */
+function requireUiWorkspace(ctx: ClientContext): UiWorkspaceCompat {
+  const uiWorkspace = (ctx as unknown as { get<T>(name: string): T | undefined }).get<UiWorkspaceCompat>('uiWorkspace')
+  if (uiWorkspace === undefined) throw new Error('ui-workspace-unavailable')
+  return uiWorkspace
+}
+
+function createCompatApi(ctx: ClientContext): CompatApi {
   const workspaces = ctx.workspaces as unknown as {
-    list: { getSnapshot(): { items: unknown[]; archivedSessionIds: string[] } }
-    insertBefore(id: unknown, before?: unknown): Promise<void>
-    rename(id: unknown, title: string): Promise<unknown>
-    delete(id: unknown): Promise<void>
+    list: { getSnapshot(): { items: readonly WorkspaceView[]; archivedSessionIds: readonly SessionId[] } }
+    insertBefore(id: WorkspaceId, before?: WorkspaceId): Promise<unknown>
+    rename(id: WorkspaceId, title: string): Promise<unknown>
+    delete(id: WorkspaceId): Promise<void>
   }
-  const uiWorkspace = (ctx as unknown as { get<T>(name: string): T }).get<{
-    forkSession(sessionId: string): Promise<string>
-  }>('uiWorkspace')
   const guard = async <T>(run: () => Promise<T>): Promise<CompatResult<T>> => {
     try {
       return compatOk(await run())
@@ -2367,13 +2456,13 @@ function createCompatApi(ctx: ClientContext): unknown {
         const snapshot = workspaces.list.getSnapshot()
         return compatOk({ archivedSessionIds: snapshot.archivedSessionIds, items: snapshot.items })
       },
-      insertBefore: (req: { workspaceId: unknown; beforeWorkspaceId?: unknown }) =>
+      insertBefore: (req: { workspaceId: WorkspaceId; beforeWorkspaceId?: WorkspaceId }) =>
         guard(() => workspaces.insertBefore(req.workspaceId, req.beforeWorkspaceId)),
-      rename: (req: { workspaceId: unknown; title: string }) => guard(() => workspaces.rename(req.workspaceId, req.title)),
-      delete: (req: { workspaceId: unknown }) => guard(() => workspaces.delete(req.workspaceId)),
+      rename: (req: { workspaceId: WorkspaceId; title: string }) => guard(() => workspaces.rename(req.workspaceId, req.title)),
+      delete: (req: { workspaceId: WorkspaceId }) => guard(() => workspaces.delete(req.workspaceId)),
     },
     sessions: {
-      history: (req: { sessionId: string }) => guard(async () => {
+      history: (req: { sessionId: SessionId }) => guard(async () => {
         const response = await fetch(STATS_ROUTE, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -2384,8 +2473,10 @@ function createCompatApi(ctx: ClientContext): unknown {
         return {
           events: (body.entries ?? []).map((entry) => ({ event: { type: entry.type, time: entry.time, data: { name: entry.name } } })),
         }
-      }),
-      fork: (req: { sessionId: string }) => guard(async () => ({ sessionId: await uiWorkspace.forkSession(req.sessionId) })),
+      }) as Promise<CompatResult<{ events: readonly HistoryEntry[] }>>,
+      fork: (req: { sessionId: SessionId }) => guard(async () => ({
+        sessionId: await requireUiWorkspace(ctx).forkSession(req.sessionId),
+      })),
     },
   }
 }
@@ -2397,8 +2488,7 @@ export function apply(ctx: ClientContext): void {
   document.head.append(style)
 
   // The wire client: official session.history RPC for stats folding.
-  const api = ((ctx.get('connection') as { api?: CompatApi }).api
-    ?? createCompatApi(ctx)) as CompatApi
+  const api: CompatApi = createCompatApi(ctx)
   // Resolve services at the ROOT context (apply time): the slot `inject:`
   // callbacks are evaluated inside the slot's own cordis scope, where these
   // services are not declared — accessing ctx.<service> there throws
@@ -2407,11 +2497,11 @@ export function apply(ctx: ClientContext): void {
   const openSessionCompat = (id: string): void => {
     const legacy = (ctx.sessions as unknown as { open?(sessionId: string): void }).open
     if (typeof legacy === 'function') legacy.call(ctx.sessions, id)
-    else ctx.get<{ openSession(sessionId: string): void }>('uiWorkspace').openSession(id)
+    else requireUiWorkspace(ctx).openSession(id as SessionId)
   }
   const sessions = new Proxy(ctx.sessions, {
     get: (target, key, receiver) => (key === 'open' ? openSessionCompat : Reflect.get(target, key, receiver)),
-  }) as ISessions
+  }) as unknown as ISessions
   const workspaces = ctx.workspaces
 
   const syncLocale = (): void => {
@@ -2612,8 +2702,7 @@ function DeleteCurrentButton({ sessionId }: DeleteCurrentButtonProps): ReactElem
         if (!response.ok || data.ok !== true) throw new Error(data.error ?? `HTTP ${response.status}`)
       } catch (error) {
         const code = error instanceof Error ? error.message : ''
-        const friendly = code === 'session-live' ? strings.deleteCurrentRunning : ''
-        const suffix = friendly !== '' ? ` (${friendly})` : code !== '' ? ` (${code})` : ''
+        const suffix = code === 'session-live' ? ` (${strings.deleteCurrentRunning})` : actionErrorSuffix(code, strings)
         window.alert(strings.deleteCurrentFailed + suffix)
       }
     })()
@@ -2644,8 +2733,8 @@ function DeleteCurrentButton({ sessionId }: DeleteCurrentButtonProps): ReactElem
 
 // ── General-settings preference row: context compaction threshold ──────────
 
-/** Default of the official `dsh-compaction-basic` plugin (`thresholdRatio`). */
-const COMPACTION_DEFAULT_RATIO = 0.8
+/** Default of DSH 0.4's official `dsh-compaction-basic` plugin (`thresholdRatio`). */
+const COMPACTION_DEFAULT_RATIO = 0.9
 
 /** Allowed threshold range, in percent (mirrors the slider and the input).
  * The engine requires thresholdRatio > retainRatio (default 0.16), hence the
@@ -3037,7 +3126,7 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
     const error = await postAction(DELETE_ROUTE, sessionId).catch((e) => e instanceof Error ? e.message : 'error')
     setBusyId(null)
     if (error !== null) {
-      showAlert(strings.failed.replace('{title}', title) + ` (${error})`)
+      showAlert(strings.failed.replace('{title}', title) + actionErrorSuffix(error, strings))
       return
     }
     await Promise.all([load(), refreshTrash()])
@@ -3061,9 +3150,15 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
     const error = await postAction(RESTORE_ROUTE, sessionId).catch((e) => e instanceof Error ? e.message : 'error')
     setBusyId(null)
     if (error !== null) {
-      showAlert(strings.restoreFailed.replace('{title}', title) + ` (${error})`)
+      showAlert(strings.restoreFailed.replace('{title}', title) + actionErrorSuffix(error, strings))
       return
     }
+    setArchivedSet((previous) => {
+      if (!previous.has(sessionId)) return previous
+      const next = new Set(previous)
+      next.delete(sessionId)
+      return next
+    })
     await Promise.all([load(), refreshTrash()])
     // Re-pull the list so a restored session re-enters the client mirror
     // (the delete flow removed it from the retained summaries).
@@ -3080,7 +3175,7 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
     const error = await postAction(PURGE_ROUTE, sessionId).catch((e) => e instanceof Error ? e.message : 'error')
     setBusyId(null)
     if (error !== null) {
-      showAlert(strings.purgeFailed.replace('{title}', title) + ` (${error})`)
+      showAlert(strings.purgeFailed.replace('{title}', title) + actionErrorSuffix(error, strings))
       return
     }
     await Promise.all([load(), refreshTrash()])
@@ -3152,7 +3247,9 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
       setDrawer({ open: false })
     } catch (error) {
       const code = error instanceof Error ? error.message : ''
-      const friendly = code === 'fork-unavailable' ? strings.forkUnavailable : ''
+      const friendly = isForkUnavailableCode(code)
+        ? strings.forkUnavailable
+        : isForkMigrationRequiredCode(code) ? strings.forkMigrationRequired : ''
       const suffix = friendly !== '' ? ` (${friendly})` : code !== '' ? ` (${code})` : ''
       showAlert(strings.forkFailed + suffix)
     } finally {

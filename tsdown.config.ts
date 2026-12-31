@@ -5,7 +5,7 @@ const PACKAGE_ID = 'dsh-session-manager'
 export default defineConfig([
   {
     name: PACKAGE_ID,
-    entry: { index: 'src/index.ts' },
+    entry: { index: 'src/index.ts', 'engine-threshold': 'src/engine-threshold.ts' },
     outDir: 'lib',
     format: 'esm',
     platform: 'node',
@@ -32,7 +32,7 @@ export default defineConfig([
     dts: false,
     clean: false,
     deps: {
-      neverBundle: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
+      neverBundle: ['react', 'react-dom', 'react/jsx-runtime', '@deepseek-ai/dsh-client-ui-primitives'],
     },
     outputOptions: {
       entryFileNames: 'client.js',
