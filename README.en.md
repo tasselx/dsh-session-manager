@@ -12,7 +12,7 @@ Possibly the most feature-complete DSH session manager plugin out there: full se
 
 - A dedicated **Session Manager** section in Settings (a settings section, sibling to Notifications)
 - Lists all sessions (title / working directory); **archived sessions** are grouped in a collapsible area at the bottom with a **one-click Restore** back to the list
-- **Trash**: deleted sessions move to the trash (keeps the most recent 10, the oldest is purged automatically), with **Restore** and **Delete permanently** actions
+- **Trash**: deleted sessions move to the trash (up to 10; when full, new deletes are refused with a clear notice and existing items are never purged automatically), with **Restore** and **Delete permanently** actions. Restoring over an existing directory at the original path returns 409 and keeps both copies until you explicitly choose
 - **Stats**: open a centered dialog with complete recent activity (turns / user messages / assistant messages / all tool calls / activity window)
 - **Continue session**: open a session and close the panel; **Pause**: stop a running session's current turn
 - **Unread / read**: a status dot next to each session's title — blue for manually marked unread, amber for the official waiting-for-input state, green for the official completion reminder, spinner while running; clicking an official dot marks it read **in place** (no navigation), clicking the blue dot clears the unread, opening a session auto-reads it; the official sidebar shows a matching blue unread dot on the session row
@@ -64,7 +64,7 @@ dsh plugin --profile web add /absolute/path/to/dsh-session-manager
 
 ```sh
 pnpm pack
-dsh plugin --profile web add /absolute/path/to/dsh-session-manager-0.4.0.tgz
+dsh plugin --profile web add /absolute/path/to/dsh-session-manager-0.4.1.tgz
 ```
 
 After installing, **restart** `dsh web` (the host plugin and the served client bundle load at startup).
@@ -94,7 +94,7 @@ The "Context compaction threshold" in General settings (17%–90% with slider sc
 1. Open **Settings** (the gear icon at the bottom of the sidebar)
 2. A dedicated **Session Manager** section appears in the settings left navigation — click it
 3. The main list shows unarchived sessions; the **Archived sessions** collapsible area at the bottom lets you view, **restore**, or delete archived sessions
-4. Deleting moves a session to the **Trash** collapsible area (keeps the most recent 10)
+4. Deleting moves a session to the **Trash** collapsible area (up to 10; restore or permanently delete items first once it is full)
 5. In the trash you can **Restore** (back to the list) or **Delete permanently** (irreversible)
 6. Per-row actions: **Continue session** (open and enter), **Pause** (stop the running turn), **Stats** (expand recent activity), **Folder** (reveal the log directory), **Delete**
 7. Workspace title actions (shown on hover): **Move to top**, **Rename**, **Delete** (red, with a confirmation dialog)
@@ -122,7 +122,7 @@ The dot next to a session's title shows one of four states: **blue** = manually 
 
 | Layer | Implementation |
 |---|---|
-| Host | `src/index.ts` registers 7 routes: `POST /delete` (archive + move non-live session files to the trash + record the entry), `POST /restore` (move files back + unarchive + drop the entry), `POST /purge` (clear trash and original files + drop the entry), `GET /trash` (trash listing), `POST /open-folder` (reveal the log directory), `POST /pause` (pause a running session), and `GET|POST /compaction-threshold` (read/write the global compaction threshold). It resolves sessions via `ctx.sessionPersistence`, archives/unarchives through `ctx.workspaceRegistry`, and persists trash entries, the archive set and the threshold via `ctx.storageDomain`; `ctx.agents` detects running sessions and refuses to delete them |
+| Host | `src/index.ts` registers 8 routes: `POST /delete` (archive + move non-live session files to the trash + record the entry; refuses with 409 `trash-full` before archiving or moving once 10 entries are kept), `POST /restore` (move files back + unarchive + drop the entry; refuses with 409 `restore-conflict` and keeps both copies when `originalPath` is occupied unless the caller passes `resolution` = `keep-trash` or `keep-existing`), `POST /purge` (drop a trash entry; in a conflict state only the trash copy is discarded and the original is kept and unarchived), `GET /trash` (trash listing and `limit`), `POST /open-folder` (reveal the log directory), `POST /pause` (pause a running session), `POST /stats` (session activity stats), and `GET|POST /compaction-threshold` (read/write the global compaction threshold). It resolves sessions via `ctx.sessionPersistence`, archives through `ctx.workspaceRegistry` (unarchiving via `unarchiveSession` or domain fallback on older hosts), and persists trash entries and the threshold via `ctx.storageDomain`; `ctx.agents` detects running sessions and refuses to delete them |
 | Client | `src/client/index.ts` registers the dedicated section through the official `settings.section` slot, lists sessions (with the archived group) from the `useSessions` / `useWorkspaces` standard feeds, and calls the host routes to delete/restore/purge; the drawer subscribes to the live session list via `sessions.list` (an ObservableSnapshot); removed session ids are remembered in browser localStorage so a live session does not "resurrect" after refresh |
 
 - **Unread mechanism**: the manual unread set lives in browser localStorage under the shared key `dsh.session-unread.v1` (format `{version:1, ids:[]}` — interoperable with other session-manager plugins); the official dots (amber/green/spinner) are driven by the official `SessionSummary` fields `pendingInteraction` / `completed` / `running`, and clicking one marks it read in place by clearing the official reminder (no session open); the sidebar blue dots are decorated onto the official tree rows by a MutationObserver (official row elements carry no session-id attribute, so rows are matched by title text)
@@ -141,7 +141,7 @@ The dot next to a session's title shows one of four states: **blue** = manually 
 
 ## Compatibility
 
-Verified on DSH `0.4.0-rc.2` (exemption-free install, host route `/dsh-session-manager/trash`, soft-delete/restore/purge, archive restore, stats and compaction threshold read/write, and the client bundle appearing in the boot graph); earlier releases were verified on `0.2.0-rc.2` and `0.3.0-rc.1`. `package.json` declares `engines.dsh: >=0.2.0-rc.1 <0.5.0-0`. Depends on the `settings.section` / `settings.general.item` / `conversation.session.header.utilities` slots and the `ctx.sessionPersistence` / `ctx.workspaceRegistry` / `ctx.agents` / `ctx.storageDomain` / `ctx.agentPresets` services; DSH 0.3+ no longer ships `@deepseek-ai/dsh-scope`, so that peer is optional. On DSH 0.4 unarchive goes through `workspaceRegistry.unarchiveSession`, permanent deletion through `workspaceRegistry.deleteSession`, and artifact paths come from the public `SessionPersistenceSnapshot.location`.
+Verified on DSH `0.4.0-rc.2` (exemption-free install, host route `/dsh-session-manager/trash`, soft-delete/restore/purge, full-trash and restore-conflict protection, archive restore, stats and compaction threshold read/write, and the client bundle appearing in the boot graph), and installation/startup verified on `0.2.0-rc.2`. `package.json` declares `engines.dsh: >=0.2.0-rc.2 <0.5.0-0` (minimum compatible version `0.2.0-rc.2`). Depends on the `settings.section` / `settings.general.item` / `conversation.session.header.utilities` slots and the `ctx.sessionPersistence` / `ctx.workspaceRegistry` / `ctx.agents` / `ctx.storageDomain` / `ctx.agentPresets` services; DSH 0.3+ no longer ships `@deepseek-ai/dsh-scope`, so that peer is optional. On DSH 0.4 unarchive goes through `workspaceRegistry.unarchiveSession`, permanent deletion through `workspaceRegistry.deleteSession`, and artifact paths come from the public `SessionPersistenceSnapshot.location`.
 
 ## Development
 

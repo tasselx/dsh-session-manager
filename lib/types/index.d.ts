@@ -14,13 +14,16 @@
  *     (a blank session without an artifact just records the entry).
  *  3. Archive the session so every client hides the row immediately.
  *  4. Record the entry (original path + deletedAt) in the plugin's storage
- *     domain; when the trash exceeds the limit, the oldest entries are
- *     purged for good.
+ *     domain. When the trash is already at TRASH_LIMIT, new soft deletes are
+ *     refused with 409 `trash-full` before any archive or file move — entries
+ *     already in the trash are never evicted implicitly.
  *
  * Restore flow:
  *  1. Find the trash entry; move the artifact back to its original path.
- *  2. Remove the session id from the workspace archive set through the
- *     workspace domain (the official broadcast refreshes every client).
+ *     If both the trash copy and an existing directory at originalPath exist,
+ *     refuse with 409 `restore-conflict` and keep both unless the caller
+ *     explicitly passes `resolution: 'keep-trash' | 'keep-existing'`.
+ *  2. Unarchive the session through the official workspace registry.
  *  3. Drop the trash entry.
  *
  * Purge flow: remove the artifact directory and the trash entry.
@@ -58,6 +61,7 @@ export type TrashEntry = z.infer<typeof trashEntrySchema>;
  * `- name: '@deepseek-ai/dsh-compaction-basic'` in a package-name entry).
  */
 export declare function parsePresetRatio(content: string): number | undefined;
+export declare function setup(ctx: Context): Promise<() => Promise<void>>;
 export declare function apply(ctx: Context): void;
 export {};
 //# sourceMappingURL=index.d.ts.map

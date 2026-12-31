@@ -14,13 +14,16 @@
  *     (a blank session without an artifact just records the entry).
  *  3. Archive the session so every client hides the row immediately.
  *  4. Record the entry (original path + deletedAt) in the plugin's storage
- *     domain; when the trash exceeds the limit, the oldest entries are
- *     purged for good.
+ *     domain. When the trash is already at TRASH_LIMIT, new soft deletes are
+ *     refused with 409 `trash-full` before any archive or file move — entries
+ *     already in the trash are never evicted implicitly.
  *
  * Restore flow:
  *  1. Find the trash entry; move the artifact back to its original path.
- *  2. Remove the session id from the workspace archive set through the
- *     workspace domain (the official broadcast refreshes every client).
+ *     If both the trash copy and an existing directory at originalPath exist,
+ *     refuse with 409 `restore-conflict` and keep both unless the caller
+ *     explicitly passes `resolution: 'keep-trash' | 'keep-existing'`.
+ *  2. Unarchive the session through the official workspace registry.
  *  3. Drop the trash entry.
  *
  * Purge flow: remove the artifact directory and the trash entry.
@@ -360,7 +363,7 @@ async function liveEngineRatio(ctx: Context): Promise<number | undefined> {
   return undefined
 }
 
-function setup(ctx: Context): Promise<() => Promise<void>> {
+export function setup(ctx: Context): Promise<() => Promise<void>> {
   return ctx.storageDomain.open(trashDomainSpec).then((trash) => {
     // The fiber can be disposed (dependency restart) while the domain opens.
     if ((ctx as unknown as { fiber?: { uid: unknown } }).fiber?.uid === null) {
@@ -434,21 +437,38 @@ function setup(ctx: Context): Promise<() => Promise<void>> {
 
         try {
           await withMutationLock(async () => {
-            const { meta, dir } = await findStoredSession(ctx, id)
             const agent = ctx.agents.get(id)
-            const live = agent !== undefined
-
             if (agent?.status === 'running') {
               respond(res, 409, { ok: false, error: 'session-live' })
               return
             }
+
+            // Refuse BEFORE archiving or moving anything when the trash is at
+            // capacity. Never evict (and silently destroy) an existing item —
+            // least of all one this same batch just moved into the trash.
+            const entries = getEntries()
+            const existingIndex = entries.findIndex((entry) => entry.sessionId === id)
+            if (existingIndex < 0 && entries.length >= TRASH_LIMIT) {
+              ctx.logger.info?.(`[dsh-session-manager] delete ${id} refused: trash full (${entries.length}/${TRASH_LIMIT})`)
+              respond(res, 409, { ok: false, error: 'trash-full', limit: TRASH_LIMIT })
+              return
+            }
+
+            const trashPath = trashSessionDir(id)
+            if (existingIndex < 0 && existsSync(trashPath)) {
+              // Never rm an untracked directory that happens to share the id path.
+              respond(res, 409, { ok: false, error: 'trash-path-conflict' })
+              return
+            }
+
+            const { meta, dir } = await findStoredSession(ctx, id)
+            const live = agent !== undefined
 
             const originalPath = dir
 
             const workspace = ctx.storageDomain.get('workspace')
             const wasArchived = workspace !== undefined
               && (workspace.global.get() as { archivedSessionIds: string[] }).archivedSessionIds.includes(id)
-            const trashPath = trashSessionDir(id)
             let archiveStarted = false
             let artifactMoved = false
             let failureCode = 'delete-failed'
@@ -469,34 +489,23 @@ function setup(ctx: Context): Promise<() => Promise<void>> {
 
               if (!live && originalPath !== undefined && existsSync(originalPath)) {
                 await mkdir(trashRoot(), { recursive: true })
-                await rm(trashPath, { recursive: true, force: true })
+                if (existingIndex >= 0) {
+                  await rm(trashPath, { recursive: true, force: true })
+                }
                 await rename(originalPath, trashPath)
                 artifactMoved = true
                 ctx.logger.debug(`[dsh-session-manager] moved ${id} artifact to trash`)
               }
 
-              const entries = getEntries()
-              const existingIndex = entries.findIndex((entry) => entry.sessionId === id)
               let next: TrashEntry[]
-              let overflow: TrashEntry[] = []
               if (existingIndex >= 0) {
-                next = entries.map((entry, index) => index === existingIndex ? { ...entry, deletedAt: Date.now() } : entry)
+                next = entries.map((entry, index) => index === existingIndex
+                  ? { ...entry, cwd: entry.cwd ?? meta?.cwd, originalPath: entry.originalPath ?? originalPath, deletedAt: Date.now() }
+                  : entry)
               } else {
                 next = [...entries, { sessionId: id, cwd: meta?.cwd, originalPath, deletedAt: Date.now() }]
-                if (next.length > TRASH_LIMIT) {
-                  overflow = next.slice(0, next.length - TRASH_LIMIT)
-                  next = next.slice(next.length - TRASH_LIMIT)
-                }
               }
               await setEntries(next)
-              for (const entry of overflow) {
-                await rm(trashSessionDir(entry.sessionId), { recursive: true, force: true }).catch(() => {})
-                // Overflowed entries never come back from trash; clean any registry reference best-effort.
-                const overflowRegistry = ctx.get('workspaceRegistry') as { deleteSession?(id: SessionId): Promise<unknown> } | undefined
-                if (overflowRegistry?.deleteSession !== undefined && ctx.agents.get(entry.sessionId as SessionId) === undefined) {
-                  await overflowRegistry.deleteSession(entry.sessionId as SessionId).catch(() => {})
-                }
-              }
 
               respond(res, 200, { ok: true })
             } catch (error) {
@@ -540,6 +549,7 @@ function setup(ctx: Context): Promise<() => Promise<void>> {
         }
         const id = parseSessionId(body)
         if (id === undefined) return respond(res, 400, { ok: false, error: 'invalid-session-id' })
+        const resolution = (body as { resolution?: unknown } | null)?.resolution
 
         try {
           await withMutationLock(async () => {
@@ -568,10 +578,22 @@ function setup(ctx: Context): Promise<() => Promise<void>> {
                 return respond(res, 500, { ok: false, error: 'no-original-path' })
               }
               if (existsSync(entry.originalPath)) {
-                // The original location was recreated (a live session kept
-                // writing there): keep the newer file, discard the trash copy.
-                await rm(from, { recursive: true, force: true })
-                ctx.logger.warn(`[dsh-session-manager] restore ${id}: original path already exists, discarding trash copy`)
+                // Conflict: both the trash copy and an existing directory at the
+                // original location hold data. By default refuse with 409 and
+                // touch neither copy, nor the trash entry / archive state.
+                if (resolution === 'keep-existing') {
+                  await rm(from, { recursive: true, force: true })
+                  ctx.logger.debug(`[dsh-session-manager] restore ${id}: explicitly discarded trash copy (keep-existing)`)
+                } else if (resolution === 'keep-trash') {
+                  await rm(entry.originalPath, { recursive: true, force: true })
+                  await mkdir(dirname(entry.originalPath), { recursive: true })
+                  await rename(from, entry.originalPath)
+                  ctx.logger.debug(`[dsh-session-manager] restore ${id}: explicitly replaced original path with trash copy`)
+                } else {
+                  ctx.logger.info?.(`[dsh-session-manager] restore ${id} conflict: original path exists, refusing to discard either copy`)
+                  respond(res, 409, { ok: false, error: 'restore-conflict' })
+                  return
+                }
               } else {
                 await mkdir(dirname(entry.originalPath), { recursive: true })
                 await rename(from, entry.originalPath)
@@ -614,6 +636,19 @@ function setup(ctx: Context): Promise<() => Promise<void>> {
             const entry = entries.find((candidate) => candidate.sessionId === id)
             if (entry === undefined) {
               respond(res, 404, { ok: false, error: 'trash-entry-not-found' })
+              return
+            }
+
+            const from = trashSessionDir(id)
+            if (existsSync(from) && entry.originalPath !== undefined && existsSync(entry.originalPath)) {
+              // Conflict state (both copies on disk): purging this trash entry
+              // discards ONLY the trash copy and unarchives the surviving
+              // original directory. Never run backend deletion or rm on
+              // `originalPath`, which holds a different set of files.
+              await unarchive(ctx, id)
+              await rm(from, { recursive: true, force: true })
+              await setEntries(entries.filter((candidate) => candidate.sessionId !== id))
+              respond(res, 200, { ok: true, keptOriginal: true })
               return
             }
 

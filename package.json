@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-manager",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Full session management for the DSH web UI: delete (with trash/restore/purge), restore archived sessions, activity stats, continue/pause, fork to a new chat, unread markers, and open log folders. Plus a global context compaction threshold. No harness changes.",
   "type": "module",
   "main": "lib/index.js",
@@ -109,7 +109,7 @@
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
-    "dsh": ">=0.2.0-rc.1 <0.5.0-0"
+    "dsh": ">=0.2.0-rc.2 <0.5.0-0"
   },
   "packageManager": "pnpm@11.21.0",
   "license": "MIT"

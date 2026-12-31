@@ -42,6 +42,8 @@ export interface ActionResultResponse {
     ok: boolean;
     /** Machine-readable failure reason. */
     error?: string;
+    /** Present on `trash-full` refusals: the trash capacity limit. */
+    limit?: number;
 }
 /** GET /dsh-session-manager/trash response body. */
 export interface TrashListResponse {

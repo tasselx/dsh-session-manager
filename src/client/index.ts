@@ -185,6 +185,24 @@ function saveRemoved(removed: ReadonlySet<string>): void {
   }
 }
 
+/** Human-readable suffix for host action error codes (includes its own parens/space). */
+function actionErrorSuffix(code: string, strings: ReturnType<typeof stringsOf>): string {
+  switch (code) {
+    case 'session-live':
+      return strings.liveError
+    case 'session-not-found':
+      return strings.notFoundError
+    case 'trash-full':
+      return strings.trashFullSuffix
+    case 'restore-conflict':
+      return strings.restoreConflictSuffix
+    case 'session-has-live-parent':
+      return strings.hasLiveParentSuffix
+    default:
+      return code !== '' ? ` (${code})` : ''
+  }
+}
+
 function loadTitles(): Record<string, string> {
   try {
     const raw = window.localStorage.getItem(TITLES_KEY)
@@ -1194,12 +1212,18 @@ function stringsOf() {
         failed: '删除会话「{title}」失败',
         liveError: '（会话正在使用中，请先停止后再删）',
         notFoundError: '（会话不存在或已被删除）',
+        trashFullSuffix: '（回收站已满，请先恢复或清理回收站后再删）',
+        trashFullShort: '回收站已满',
+        restoreConflictSuffix: '（原位置已存在同名目录，双方文件与回收站记录均已保留）',
+        hasLiveParentSuffix: '（父会话仍存在，子代理会话需随父会话一起删除）',
+        restoreConflictPrompt: '会话「{title}」的原位置已存在同名目录，双方文件和回收站记录都已保留。\n\n点「确定」：用回收站中的副本覆盖原位置。\n点「取消」：保持现状不动（若想保留原位置、丢弃回收站副本，可在回收站点「彻底删除」）。',
+        batchTrashFullConfirmNote: '\n（回收站目前只剩 {free} 个空位，选中的 {count} 项超出空位；超出的会话会留在原处并计入失败，不会挤掉已有记录。）',
         running: '运行中',
         archived: '已归档',
         archivedGroup: '已归档会话',
         archivedHint: '已归档会话删除后移入回收站；这里只是归档状态（侧边栏隐藏）。',
         trashGroup: '回收站',
-        trashHint: '保留最近 {limit} 条已删除会话，超出后最早的一条会被自动彻底删除。',
+        trashHint: '最多保留 {limit} 条已删除会话。回收站满后新的删除会被拒绝，不会自动清除已有记录。',
         trashEmpty: '回收站为空。',
         trashLoadFailed: '回收站加载失败',
         restore: '恢复',
@@ -1293,12 +1317,18 @@ function stringsOf() {
         failed: 'Failed to delete session "{title}"',
         liveError: ' (session is in use; stop it before deleting)',
         notFoundError: ' (session does not exist or was already deleted)',
+        trashFullSuffix: ' (trash is full; restore or clean up items in Trash before deleting more)',
+        trashFullShort: 'trash is full',
+        restoreConflictSuffix: ' (original location already exists; both copies and the trash entry were kept)',
+        hasLiveParentSuffix: ' (subagent session cannot be deleted while its parent session exists)',
+        restoreConflictPrompt: 'An item already exists at the original location of "{title}"; both copies and the trash entry were kept.\n\nClick OK to overwrite the original location with the trash copy.\nClick Cancel to keep everything unchanged (to discard only the trash copy and keep the original, use "Delete permanently" in Trash).',
+        batchTrashFullConfirmNote: '\n(Trash currently has only {free} free slots for {count} selected sessions. Items beyond capacity stay where they are and are reported as failed — existing trash items are never evicted.)',
         running: 'running',
         archived: 'archived',
         archivedGroup: 'Archived sessions',
         archivedHint: 'Deleting an archived session moves it to the trash; this list is just the archived (sidebar-hidden) state.',
         trashGroup: 'Trash',
-        trashHint: 'Keeps the most recent {limit} deleted sessions; the oldest one is purged automatically when the limit is exceeded.',
+        trashHint: 'Keeps up to {limit} deleted sessions. When full, new deletions are refused — existing items are never removed automatically.',
         trashEmpty: 'The trash is empty.',
         trashLoadFailed: 'Failed to load the trash',
         restore: 'Restore',
@@ -1803,9 +1833,7 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
       void (sessions as unknown as { refresh?: () => Promise<unknown> }).refresh?.()
     } catch (error) {
       const code = error instanceof Error ? error.message : ''
-      const friendly = code === 'session-live' ? strings.liveError : code === 'session-not-found' ? strings.notFoundError : ''
-      const suffix = friendly !== '' ? friendly : code !== '' ? ` (${code})` : ''
-      showNotice({ kind: 'error', text: strings.failed.replace('{title}', title) + suffix })
+      showNotice({ kind: 'error', text: strings.failed.replace('{title}', title) + actionErrorSuffix(code, strings) })
     } finally {
       setBusyId(null)
     }
@@ -1837,12 +1865,20 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
     // operator's back.
     const ids = selectedAmong(selectedIds, batchSelectable)
     if (ids.length === 0) return
-    if (!window.confirm(strings.batchDeleteConfirm.replace('{count}', String(ids.length)))) return
+    const freeSlots = Math.max(0, trashLimit - (trash?.length ?? 0))
+    let confirmText = strings.batchDeleteConfirm.replace('{count}', String(ids.length))
+    if (ids.length > freeSlots) {
+      confirmText += strings.batchTrashFullConfirmNote
+        .replace('{free}', String(freeSlots))
+        .replace('{count}', String(ids.length))
+    }
+    if (!window.confirm(confirmText)) return
     setNotice(null)
     let okCount = 0
     let failCount = 0
     const failedTitles: string[] = []
-    for (const sessionId of ids) {
+    for (let i = 0; i < ids.length; i++) {
+      const sessionId = ids[i]
       const title = list.byId[sessionId as SessionId]?.displayTitle ?? sessionId
       saveTitle(sessionId, title)
       try {
@@ -1857,8 +1893,18 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
       } catch (error) {
         failCount += 1
         const code = error instanceof Error ? error.message : ''
-        const friendly = code === 'session-live' ? strings.liveError : code === 'session-not-found' ? strings.notFoundError : ''
-        failedTitles.push(friendly !== '' ? `${title} (${friendly})` : code !== '' ? `${title} (${code})` : title)
+        failedTitles.push(`${title}${actionErrorSuffix(code, strings)}`)
+        if (code === 'trash-full') {
+          // Trash is full; the host refuses without evicting anything. Stop
+          // issuing further requests and report the remaining items honestly.
+          for (let j = i + 1; j < ids.length; j++) {
+            const restId = ids[j]
+            const restTitle = list.byId[restId as SessionId]?.displayTitle ?? restId
+            failedTitles.push(`${restTitle}${actionErrorSuffix('trash-full', strings)}`)
+          }
+          failCount = ids.length - okCount
+          break
+        }
       }
     }
     setSelectedIds(new Set())
@@ -1872,20 +1918,31 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
     }
     // Same as single delete: drop deleted sessions from the retained summaries.
     void (sessions as unknown as { refresh?: () => Promise<unknown> }).refresh?.()
-  }, [selectedIds, batchSelectable, strings, list.byId, loadTrash, showNotice, sessions])
+  }, [selectedIds, batchSelectable, strings, list.byId, trash, trashLimit, loadTrash, showNotice, sessions])
 
   const handleRestore = useCallback(async (sessionId: string, title: string): Promise<void> => {
     if (!window.confirm(strings.restoreConfirm.replace('{title}', title))) return
     setBusyId(sessionId)
     setNotice(null)
     try {
-      const response = await fetch(RESTORE_ROUTE, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ sessionId }),
-      })
-      const data = (await response.json().catch(() => ({}))) as ActionResultResponse
-      if (!response.ok || data.ok !== true) throw new Error(data.error ?? `HTTP ${response.status}`)
+      const sendRestore = async (resolution?: 'keep-trash'): Promise<{ ok: boolean; code: string }> => {
+        const response = await fetch(RESTORE_ROUTE, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(resolution === undefined ? { sessionId } : { sessionId, resolution }),
+        })
+        const data = (await response.json().catch(() => ({}))) as ActionResultResponse
+        return response.ok && data.ok === true ? { ok: true, code: '' } : { ok: false, code: data.error ?? `HTTP ${response.status}` }
+      }
+      let outcome = await sendRestore()
+      if (!outcome.ok && outcome.code === 'restore-conflict') {
+        if (!window.confirm(strings.restoreConflictPrompt.replace('{title}', title))) {
+          await loadTrash()
+          return
+        }
+        outcome = await sendRestore('keep-trash')
+      }
+      if (!outcome.ok) throw new Error(outcome.code)
       await loadTrash()
       showNotice({ kind: 'ok', text: strings.restored.replace('{title}', title) })
       // Re-pull the list so a restored session re-enters the client mirror.
@@ -1893,8 +1950,7 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
       unmarkRemoved(sessionId)
     } catch (error) {
       const code = error instanceof Error ? error.message : ''
-      const suffix = code !== '' ? ` (${code})` : ''
-      showNotice({ kind: 'error', text: strings.restoreFailed.replace('{title}', title) + suffix })
+      showNotice({ kind: 'error', text: strings.restoreFailed.replace('{title}', title) + actionErrorSuffix(code, strings) })
     } finally {
       setBusyId(null)
     }
@@ -2646,8 +2702,7 @@ function DeleteCurrentButton({ sessionId }: DeleteCurrentButtonProps): ReactElem
         if (!response.ok || data.ok !== true) throw new Error(data.error ?? `HTTP ${response.status}`)
       } catch (error) {
         const code = error instanceof Error ? error.message : ''
-        const friendly = code === 'session-live' ? strings.deleteCurrentRunning : ''
-        const suffix = friendly !== '' ? ` (${friendly})` : code !== '' ? ` (${code})` : ''
+        const suffix = code === 'session-live' ? ` (${strings.deleteCurrentRunning})` : actionErrorSuffix(code, strings)
         window.alert(strings.deleteCurrentFailed + suffix)
       }
     })()
@@ -3071,7 +3126,7 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
     const error = await postAction(DELETE_ROUTE, sessionId).catch((e) => e instanceof Error ? e.message : 'error')
     setBusyId(null)
     if (error !== null) {
-      showAlert(strings.failed.replace('{title}', title) + ` (${error})`)
+      showAlert(strings.failed.replace('{title}', title) + actionErrorSuffix(error, strings))
       return
     }
     await Promise.all([load(), refreshTrash()])
@@ -3095,7 +3150,7 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
     const error = await postAction(RESTORE_ROUTE, sessionId).catch((e) => e instanceof Error ? e.message : 'error')
     setBusyId(null)
     if (error !== null) {
-      showAlert(strings.restoreFailed.replace('{title}', title) + ` (${error})`)
+      showAlert(strings.restoreFailed.replace('{title}', title) + actionErrorSuffix(error, strings))
       return
     }
     setArchivedSet((previous) => {
@@ -3120,7 +3175,7 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
     const error = await postAction(PURGE_ROUTE, sessionId).catch((e) => e instanceof Error ? e.message : 'error')
     setBusyId(null)
     if (error !== null) {
-      showAlert(strings.purgeFailed.replace('{title}', title) + ` (${error})`)
+      showAlert(strings.purgeFailed.replace('{title}', title) + actionErrorSuffix(error, strings))
       return
     }
     await Promise.all([load(), refreshTrash()])

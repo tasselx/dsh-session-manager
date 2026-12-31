@@ -12,7 +12,7 @@
 
 - 设置页新增独立的「会话管理」分栏（与 Notifications 同级的设置分区）
 - 面板列出全部会话（标题 / 工作目录），底部折叠区单独展示**已归档会话**，支持**一键恢复**回到会话列表
-- **回收站**：删除的会话移入回收站（保留最近 10 条，超出自动清除最早一条），可**恢复**或**彻底删除**
+- **回收站**：删除的会话移入回收站（最多 10 条；满员时拒绝新删除并提示，绝不自动清除已有记录），可**恢复**或**彻底删除**；恢复原路径已被同名目录占用时返回 409 冲突并保留双方文件，由你明确选择如何处理
 - **统计**：每个会话可在居中弹窗中查看完整近期活动统计（轮次 / 用户消息 / 助手消息 / 全部工具调用 / 活动窗口）
 - **继续会话**：一键打开会话并关闭面板；**暂停**：停止正在运行会话的当前回合
 - **未读 / 已读**：会话行标题旁显示状态点——手动未读为蓝色、官方等待输入为琥珀、官方完成提醒为绿色、运行中为转圈；点击官方状态点**就地已读**（不跳转），点击蓝色点清除未读，打开会话自动已读；官方侧边栏的对应会话行旁同步显示蓝色未读点
@@ -64,7 +64,7 @@ dsh plugin --profile web add /absolute/path/to/dsh-session-manager
 
 ```sh
 pnpm pack
-dsh plugin --profile web add /absolute/path/to/dsh-session-manager-0.4.0.tgz
+dsh plugin --profile web add /absolute/path/to/dsh-session-manager-0.4.1.tgz
 ```
 
 安装完成后**重启** `dsh web`（host 插件与客户端 bundle 需要重启加载）。
@@ -94,7 +94,7 @@ dsh plugin --profile web add /absolute/path/to/dsh-session-manager-0.4.0.tgz
 1. 打开侧边栏底部 **设置**（齿轮图标）
 2. 设置页面左侧导航出现独立的 **会话管理** 分栏，点击进入
 3. 主列表为未归档会话；底部「已归档会话」折叠区可展开查看、**恢复**或删除归档会话
-4. 删除会话 → 进入底部「回收站」折叠区（保留最近 10 条）
+4. 删除会话 → 进入底部「回收站」折叠区（最多 10 条；满员后新删除会被拒绝，需先恢复或彻底删除腾出位置）
 5. 回收站内可 **恢复**（回到会话列表）或 **彻底删除**（永久清除，不可恢复）
 6. 每行操作：**继续会话**（打开并进入对话）、**暂停**（停止正在运行的回合）、**统计**（展开近期活动）、**文件夹**（打开日志目录）、**删除**
 7. 工作区标题右侧（悬停显示）：**置于顶部**（挪到最前）、**重命名**、**删除**（红色，二次确认）
@@ -122,7 +122,7 @@ dsh plugin --profile web add /absolute/path/to/dsh-session-manager-0.4.0.tgz
 
 | 层 | 实现 |
 |---|---|
-| Host | `src/index.ts` 注册 7 条路由：`POST /delete`（归档 + 非 live 会话文件移入回收站 + 记录条目）、`POST /restore`（文件移回 + 取消归档 + 删除条目）、`POST /purge`（清除回收站与原位置文件 + 删除条目）、`GET /trash`（回收站列表）、`POST /open-folder`（打开日志目录）、`POST /pause`（暂停运行中会话）、`GET|POST /compaction-threshold`（读写全局压缩阈值）。通过 `ctx.sessionPersistence` 定位会话、`ctx.workspaceRegistry` 归档/取消归档、`ctx.storageDomain` 持久化回收站条目、归档集合与阈值；`ctx.agents` 检测运行中的会话并拒绝删除 |
+| Host | `src/index.ts` 注册 8 条路由：`POST /delete`（归档 + 非 live 会话文件移入回收站 + 记录条目；满 10 条时先于归档/移动返回 409 `trash-full`）、`POST /restore`（文件移回 + 取消归档 + 删除条目；原路径已被占用时默认 409 `restore-conflict` 保留双方，可显式传 `resolution`（`keep-trash` 或 `keep-existing`）确认处理）、`POST /purge`（清除回收站条目；冲突态下只丢弃回收站副本并保留/取消归档原目录，普通态清除对应会话文件）、`GET /trash`（回收站列表与 `limit`）、`POST /open-folder`（打开日志目录）、`POST /pause`（暂停运行中会话）、`POST /stats`（会话活动统计）、`GET|POST /compaction-threshold`（读写全局压缩阈值）。通过 `ctx.sessionPersistence` 定位会话、`ctx.workspaceRegistry` 归档/取消归档（老版本回退 domain 写入）、`ctx.storageDomain` 持久化回收站条目与阈值；`ctx.agents` 检测运行中的会话并拒绝删除 |
 | Client | `src/client/index.ts` 通过官方 `settings.section` 插槽注册独立分栏，用 `useSessions` / `useWorkspaces` 标准数据源列出会话（含归档/回收站分组），删除/恢复/彻底删除调用 host 路由；抽屉通过 `sessions.list`（ObservableSnapshot）订阅实时列表；彻底删除的会话 id 记录在浏览器 localStorage，避免 live 会话删除后刷新「复活」 |
 
 - **未读机制**：手动未读集保存在浏览器 localStorage 的共享 key `dsh.session-unread.v1`（`{version:1, ids:[]}` 格式，与其他会话管理插件互通）；官方状态点（琥珀/绿色/转圈）由官方 `SessionSummary` 的 `pendingInteraction` / `completed` / `running` 字段驱动，点击就地已读通过清除官方提醒标记实现，无需打开会话；侧边栏的蓝色未读点由 MutationObserver 装饰官方树节点（官方行元素没有会话 id 属性，故按标题文本匹配）
@@ -142,7 +142,7 @@ dsh plugin --profile web add /absolute/path/to/dsh-session-manager-0.4.0.tgz
 
 ## 兼容性
 
-当前版本在 DSH `0.4.0-rc.2` 上实测通过（免豁免安装、宿主路由 `/dsh-session-manager/trash`、软删/恢复/彻底删除、归档恢复、统计与压缩阈值读写、客户端 bundle 入图）；更早版本在 `0.2.0-rc.2` 与 `0.3.0-rc.1` 实测过。`package.json` 声明 `engines.dsh: >=0.2.0-rc.1 <0.5.0-0`。依赖 `settings.section` / `settings.general.item` / `conversation.session.header.utilities` 插槽与 `ctx.sessionPersistence` / `ctx.workspaceRegistry` / `ctx.agents` / `ctx.storageDomain` / `ctx.agentPresets` 服务；DSH 0.3 起不再随宿主附带 `@deepseek-ai/dsh-scope`，该 peer 已标为可选。DSH 0.4 下取消归档走官方 `workspaceRegistry.unarchiveSession`，彻底删除走官方 `workspaceRegistry.deleteSession`，工件路径读取公开的 `SessionPersistenceSnapshot.location`。
+当前版本在 DSH `0.4.0-rc.2` 上实测通过（免豁免安装、宿主路由 `/dsh-session-manager/trash`、软删/恢复/彻底删除、回收站满员保护与恢复冲突保护、归档恢复、统计与压缩阈值读写、客户端 bundle 入图），并在 `0.2.0-rc.2` 安装启动验证过；`package.json` 声明 `engines.dsh: >=0.2.0-rc.2 <0.5.0-0`（最低兼容 `0.2.0-rc.2`）。依赖 `settings.section` / `settings.general.item` / `conversation.session.header.utilities` 插槽与 `ctx.sessionPersistence` / `ctx.workspaceRegistry` / `ctx.agents` / `ctx.storageDomain` / `ctx.agentPresets` 服务；DSH 0.3 起不再随宿主附带 `@deepseek-ai/dsh-scope`，该 peer 已标为可选。DSH 0.4 下取消归档走官方 `workspaceRegistry.unarchiveSession`，彻底删除走官方 `workspaceRegistry.deleteSession`，工件路径读取公开的 `SessionPersistenceSnapshot.location`。
 
 ## 开发
 
