@@ -1,14 +1,16 @@
 /** Type-only faces shared by the DSH 0.1.x and 0.2.x client adapters. */
 import type { Context } from '@deepseek-ai/cordis'
-import type { SessionId, WorkspaceId, WorkspaceView } from '@deepseek-ai/dsh-api-remotes/client'
+import type { WorkspaceId, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
+import type { ISessions as HostISessions } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { IWorkspaces as HostIWorkspaces } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { SlotCore, SlotMap } from '@deepseek-ai/dsh-client-ui-slots'
-import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types'
 // Both versions provide these UI adapters; their imports merge the active
 // version's sessions/workspaces services and standard selector hooks.
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 
-type HostSessionListState = ReturnType<Context['sessions']['list']['getSnapshot']>
+type HostSessionListState = ReturnType<HostISessions['list']['getSnapshot']>
 
 export type SessionSummary = HostSessionListState['byId'][SessionId] & {
   /** These row fields were moved out of the session catalog in DSH 0.2.x. */
@@ -34,7 +36,7 @@ export interface ISessions extends SessionStoreService {
   open(sessionId: SessionId): void
 }
 
-export type IWorkspaces = Pick<Context['workspaces'], 'list' | 'insertBefore' | 'rename' | 'delete'>
+export type IWorkspaces = Pick<HostIWorkspaces, 'list' | 'insertBefore' | 'rename' | 'delete'>
 export type WorkspaceListState = ReturnType<IWorkspaces['list']['getSnapshot']>
 
 /** Keep the canonical typed slot registration contract in both versions. */

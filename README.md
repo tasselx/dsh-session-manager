@@ -122,11 +122,11 @@ dsh plugin --profile web add /absolute/path/to/dsh-session-manager-0.2.2.tgz
 
 | 层 | 实现 |
 |---|---|
-| Host | `src/index.ts` 注册 7 条路由：`POST /delete`（归档 + 非 live 会话文件移入回收站 + 记录条目）、`POST /restore`（文件移回 + 取消归档 + 删除条目）、`POST /purge`（清除回收站与原位置文件 + 删除条目）、`GET /trash`（回收站列表）、`POST /open-folder`（打开日志目录）、`POST /pause`（暂停运行中会话）、`GET|POST /compaction-threshold`（读写全局压缩阈值）。通过 `ctx.sessionPersistence` 定位会话、`ctx.workspaceRegistry` 归档/取消归档、`ctx.storageDomain` 持久化回收站条目、归档集合与阈值；`ctx.agents` 检测运行中的会话并拒绝删除 |
+| Host | `src/index.ts` 注册 7 条路由：`POST /delete`（归档 + 非 live 会话文件移入回收站 + 记录条目）、`POST /restore`（文件移回 + 取消归档 + 删除条目）、`POST /purge`（清除回收站与原位置文件 / 无文件产物后端调用 `deleteSession` + 取消归档标记 + 删除条目）、`GET /trash`（回收站列表）、`POST /open-folder`（打开日志目录）、`POST /pause`（暂停运行中会话）、`GET|POST /compaction-threshold`（读写全局压缩阈值）。通过 `ctx.sessionPersistence.list()` 快照的官方 `location.path` 定位会话（旧版回退私有 `locate`）、`ctx.workspaceRegistry` 归档/取消归档（DSH 0.4 用公开的 `archiveSession(id, { stopActivity: true })` / `unarchiveSession`，旧版回退存储域）、`ctx.storageDomain` 持久化回收站条目、归档集合与阈值；`ctx.agents` 检测运行中的会话并拒绝删除 |
 | Client | `src/client/index.ts` 通过官方 `settings.section` 插槽注册独立分栏，用 `useSessions` / `useWorkspaces` 标准数据源列出会话（含归档/回收站分组），删除/恢复/彻底删除调用 host 路由；抽屉通过 `sessions.list`（ObservableSnapshot）订阅实时列表；彻底删除的会话 id 记录在浏览器 localStorage，避免 live 会话删除后刷新「复活」 |
 
-- **未读机制**：手动未读集保存在浏览器 localStorage 的共享 key `dsh.session-unread.v1`（`{version:1, ids:[]}` 格式，与其他会话管理插件互通）；官方状态点（琥珀/绿色/转圈）由官方 `SessionSummary` 的 `pendingInteraction` / `completed` / `running` 字段驱动，点击就地已读通过清除官方提醒标记实现，无需打开会话；侧边栏的蓝色未读点由 MutationObserver 装饰官方树节点（官方行元素没有会话 id 属性，故按标题文本匹配）
-- **压缩阈值全局生效**：保存在存储域（`dsh_delete_session` 的 `thresholdRatio`）；如果默认 Agent 预设是用户预设，则同时写入 agent-presets 服务解析出的 `agent.cordis.yml`，系统预设文件保持只读。host 在每个 `agent/pre-step` 钩子里把阈值写入所有预设的压缩引擎配置，因此对所有 Agent 预设的会话统一生效，重启后依然有效
+- **未读机制**：手动未读集保存在浏览器 localStorage 的共享 key `dsh.session-unread.v1`（`{version:1, ids:[]}` 格式，与其他会话管理插件互通）；官方状态点（琥珀/绿色/转圈）在 DSH 0.4 由官方 `useSessionStatus` 的 `running` / `pendingInteraction` / `completionUnread` 驱动（旧版回退 `SessionSummary` 的对应字段），点击绿色点就地已读通过官方 `uiSession:sessionStatus` 的 `mark` 发送，无需打开会话；侧边栏的蓝色未读点由 MutationObserver 装饰官方树节点（官方行元素没有会话 id 属性，故按标题文本匹配）
+- **压缩阈值全局生效**：保存在存储域（`dsh_delete_session` 的 `thresholdRatio`）；如果默认 Agent 预设是用户预设，则同时写入 agent-presets 服务解析出的 `agent.cordis.yml`，系统预设文件保持只读（DSH 0.4 的预设不再暴露文件路径，读取当前值改走官方 `readDocument`，写入仅保留用户文件回退）。host 在每个 `agent/pre-step` 钩子里把阈值写入所有预设的压缩引擎配置（DSH 0.4 的配置对象被冻结，改为替换引擎实例的 `config` 引用），因此对所有 Agent 预设的会话统一生效，重启后依然有效
 - 删除时先走官方归档通道：侧边栏立即隐藏该会话
 - 回收站条目持久化在 DSH 存储域（`~/.dsh/storages/dsh_delete_session.json`），文件在 `~/.dsh/dsh-delete-session-trash/`
 - 工作区记账（`sessionIds` 槽位）在下次启动时由 registry 重建索引自动对账，无需手动编辑文件
@@ -137,17 +137,20 @@ dsh plugin --profile web add /absolute/path/to/dsh-session-manager-0.2.2.tgz
 - **不能删除正在运行的会话**（按钮禁用并拒绝删除），多标签页场景请先在别处确认该会话已停止
 - **子代理会话可删除**（非运行中），包括主会话已删除的「孤儿子代理」——不会再有无法清理的残留会话
 - live 会话（当前进程内打开的会话）删除后，其内存状态由 DSH 在重启时彻底清理
-- 已彻底删除的会话 id 会保留在浏览器 localStorage（防止刷新后重新出现）与归档集合中（无害残留，不显示）
+- 已彻底删除的会话 id 会保留在浏览器 localStorage（防止刷新后重新出现）；回收站清理时会同步清除归档标记，无文件产物的后端通过 `deleteSession` 删除持久化记录
+- DSH 0.4.0-rc.2 的 SQLite 持久化后端不提供删除能力（`capabilities().delete` 为 false）：无文件产物的会话可以归档/恢复，但「彻底删除」会失败并保留回收站条目；默认 JSONL 后端不受影响
 - 侧边栏未读点按标题文本匹配，存在重复标题的会话时两者会共享同一个点（会话管理抽屉内不受影响，按真实会话 id 精确标记）
 
 ## 兼容性
 
-当前版本在 DSH `0.2.0-rc.2` 与 `0.3.0-rc.1` 上实测通过（安装、Web 会话管理页、`/dsh-session-manager/trash`）；`package.json` 声明 `engines.dsh: >=0.2.0-rc.1 <0.4.0-0`，`0.2.2-rc.5` 只核对了版本范围满足、未单独运行。依赖 `settings.section` / `settings.general.item` / `conversation.session.header.utilities` 插槽与 `ctx.sessionPersistence` / `ctx.workspaceRegistry` / `ctx.agents` / `ctx.storageDomain` / `ctx.agentPresets` 服务；DSH 0.3 不再随宿主附带 `@deepseek-ai/dsh-scope`，该 peer 已标为可选。DSH 版本升级后如插槽或服务 API 变化，需要同步适配。
+当前版本适配 DSH `0.4.0-rc.2`，并保留对 `0.2.0-rc.2` / `0.3.0-rc.1` 的兼容回退；`package.json` 声明 `engines.dsh: >=0.2.0-rc.1 <0.5.0-0`，`@deepseek-ai/dsh-*` peer 范围追加 `|| ^0.4.0-rc.2`。DSH 0.4 的主要适配：快照的官方 `location.path`、公开的 `archiveSession` / `unarchiveSession` / `deleteSession`、冻结的压缩引擎配置与 `agentPresets.readDocument`、官方 `useSessionStatus` 状态源。
+
+验证情况：仓库内以 DSH `0.4.0-rc.2` 类型与依赖通过 `pnpm typecheck`、`pnpm test`（44 项）与 `pnpm build`；本次适配未重启或加载宿主，DSH `0.4.0-rc.2` 中的实际安装、Web 会话管理页与删除/恢复/彻底删除流程尚未实测。此前版本在 `0.2.0-rc.2` 与 `0.3.0-rc.1` 上实测通过（安装、Web 会话管理页、`/dsh-session-manager/trash`），本次改动保留了旧版回退分支但未在旧宿主上重新实测。依赖 `settings.section` / `settings.general.item` / `conversation.session.header.utilities` 插槽与 `ctx.sessionPersistence` / `ctx.workspaceRegistry` / `ctx.agents` / `ctx.storageDomain` / `ctx.agentPresets` 服务；DSH 0.3 不再随宿主附带 `@deepseek-ai/dsh-scope`，该 peer 已标为可选。DSH 版本升级后如插槽或服务 API 变化，需要同步适配。
 
 ## 开发
 
 ```sh
-pnpm install        # 安装依赖（@deepseek-ai 系列为 link 本地开发依赖）
+pnpm install        # 安装依赖（@deepseek-ai 开发依赖固定为 0.4.0-rc.2，用于类型检查与构建）
 pnpm run check      # typecheck + test + build
 pnpm run pack:release  # 生成固定文件名 dsh-session-manager.tgz
 ```

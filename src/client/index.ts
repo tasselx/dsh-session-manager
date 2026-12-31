@@ -11,7 +11,7 @@
  */
 import type { SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots'
 import type { CompatApi, CompatResult, HistoryEntry, ISessions, IWorkspaces, SessionListState, SessionStoreService, SessionSummary, SlotRegistry, WorkspaceListState } from './compat.ts'
-import type { SessionId } from '@deepseek-ai/dsh-api-remotes/client'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 // Type-only: brings the `settings.section` SlotMap declaration into this program.
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 // Type-only: brings the `sidebar.footer.action` SlotMap declaration into this program.
@@ -22,10 +22,14 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 // Type-only: merges the 'title' projection key the wire session summaries read.
 import type {} from '@deepseek-ai/dsh-session-title/client'
+import type {} from '@deepseek-ai/dsh-client-ui-session/client'
+import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
+import type { UseSessionStatus } from '@deepseek-ai/dsh-client-ui-session-status/client'
+import { EMPTY_SESSION_STATUS, dismissLegacyOfficialDot, rowStatusDot, type RowStatusDot } from './status.ts'
 // Type-only: brings the connection/remote merges and shared wire types.
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
-import type { SessionId as WireSessionId } from '@deepseek-ai/dsh-api-remotes/client'
-import type { WorkspaceView } from '@deepseek-ai/dsh-api-remotes/client'
+import type { SessionId as WireSessionId } from '@deepseek-ai/dsh-session/types'
+import type { WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
 import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
 import { createElement, Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ChangeEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactElement } from 'react'
@@ -127,22 +131,6 @@ function useUnread(): Set<string> {
   return unreadState.ids
 }
 
-/** Official status-dot state for a row: running ring outranks, then the
- * MANUAL unread mark (blue, ours), then the official amber pending-user
- * interaction, then the green done reminder. Mirrors the sidebar dots.
- * Clicking an OFFICIAL dot opens the session (the official "read" action:
- * select clears the green reminder); clicking the blue one clears the mark. */
-type RowStatusDot = 'ongoing' | 'blue' | 'amber' | 'green' | null
-function rowStatusDot(
-  session: { running?: boolean; pendingInteraction?: unknown; completed?: boolean },
-  manuallyUnread: boolean,
-): RowStatusDot {
-  if (session.running === true) return 'ongoing'
-  if (manuallyUnread) return 'blue'
-  if (session.pendingInteraction !== undefined) return 'amber'
-  if (session.completed === true) return 'green'
-  return null
-}
 /** Render the official StateDot for a status, or the clickable read placeholder. */
 function renderStatusDot(status: RowStatusDot, title: string, onToggle: () => void): ReactElement {
   return createElement('button', {
@@ -1039,7 +1027,7 @@ function RowActions({ items, strings, compact }: { items: readonly RowActionItem
     rest.length === 0 ? null : createElement('span', {
       key: 'more',
       className: 'dsh-delete-session__more-wrap',
-      ref: (node: HTMLSpanElement | null) => { wrapRef.current = node },
+      ref: (node: HTMLSpanElement | null): void => { wrapRef.current = node },
     },
       createElement(Button, {
         className: 'dsh-row-action dsh-delete-session__more-trigger',
@@ -1082,6 +1070,10 @@ function RowActions({ items, strings, compact }: { items: readonly RowActionItem
 interface SessionManagerProps {
   useSessions: SnapshotSelectorHook<SessionListState>
   useWorkspaces: SnapshotSelectorHook<WorkspaceListState>
+  /** DSH 0.4 official status feed (running / pending / unread completion). */
+  useSessionStatus?: UseSessionStatus
+  /** DSH 0.4 reading mark for clearing the official green reminder. */
+  markSessionRead?: (sessionId: string, unread: boolean) => boolean
   /** Wire client for the official session.history RPC (stats folding). */
   api: Pick<CompatApi, 'sessions'>
   /** Browser sessions service: open a session and close the settings panel. */
@@ -1376,7 +1368,7 @@ function stringsOf() {
       }
 }
 
-function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceActions, close }: SessionManagerProps): ReactElement {
+function SessionManager({ useSessions, useWorkspaces, useSessionStatus, markSessionRead, api, sessions, workspaceActions, close }: SessionManagerProps): ReactElement {
   const list = useSessions((state) => state)
   const workspaces = useWorkspaces((state) => state)
   // One matchMedia listener for the list; every row reuses the verdict.
@@ -1393,6 +1385,8 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
   const [stats, setStats] = useState<StatsState | null>(null)
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(new Set())
   const unread = useUnread()
+  const statusHook: UseSessionStatus = useSessionStatus ?? (((selector) => selector(EMPTY_SESSION_STATUS)) as UseSessionStatus)
+  const sessionStatuses = statusHook((state) => state)
   // Search needle and the workspaces the viewer opened past the fold
   // (null = never chose, which is what lets the automatic fold apply).
   const [query, setQuery] = useState('')
@@ -2133,29 +2127,18 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
         createElement('div', { className: 'dsh-delete-session__row-title', title: session.displayTitle },
           createElement('span', { className: 'dsh-delete-session__row-title-text' }, session.displayTitle),
           (() => {
-            const dotStatus = rowStatusDot(session, unread.has(session.id))
+            const dotStatus = rowStatusDot(session, unread.has(session.id), sessionStatuses.get(session.id))
             return renderStatusDot(
               dotStatus,
               dotStatus !== null ? strings.read : strings.unread,
               () => {
                 if (dotStatus === 'amber' || dotStatus === 'green') {
-                  // Dismiss the OFFICIAL dot in place (no navigation): delete
-                  // the manager's private marker and refresh the shared list
-                  // store, so the sidebar dot disappears on both surfaces.
-                  try {
-                    const manager = (sessions as unknown as {
-                      manager?: {
-                        completedNotifications?: Set<string>
-                        pendingInteractions?: Map<string, unknown>
-                        notifier?: { markDirty(): void }
-                      }
-                    }).manager
-                    const changed = dotStatus === 'green'
-                      ? (manager?.completedNotifications?.delete(session.id) ?? false)
-                      : (manager?.pendingInteractions?.delete(session.id) ?? false)
-                    if (changed) manager?.notifier?.markDirty()
-                  } catch {
-                    // Best-effort; the next list refresh re-baselines.
+                  // Dismiss the OFFICIAL dot in place (no navigation). DSH 0.4
+                  // uses the shared reading mark; 0.2/0.3 drop the private marker.
+                  if (dotStatus === 'green' && markSessionRead?.(session.id, false) === true) {
+                    // Reading mark sent through the official status service.
+                  } else {
+                    dismissLegacyOfficialDot(sessions, session.id, dotStatus)
                   }
                   setUnread(session.id, false)
                 } else {
@@ -2413,6 +2396,12 @@ export function apply(ctx: ClientContext): void {
     get: (target, key, receiver) => (key === 'open' ? openSessionCompat : Reflect.get(target, key, receiver)),
   }) as ISessions
   const workspaces = ctx.workspaces
+  const markSessionRead = (sessionId: string, unread: boolean): boolean => {
+    const status = ctx.get('uiSession:sessionStatus') as { mark?: (id: SessionId, unread: boolean) => Promise<void> } | undefined
+    if (typeof status?.mark !== 'function') return false
+    void status.mark(sessionId as SessionId, unread).catch(() => {})
+    return true
+  }
 
   const syncLocale = (): void => {
     setAppLocale(ctx.locale.getLocale().active)
@@ -2535,7 +2524,7 @@ export function apply(ctx: ClientContext): void {
       order: 60,
       label: () => t('nav'),
       locale: NS,
-      inject: () => ({ api, sessions, workspaceActions: workspaces }),
+      inject: () => ({ api, sessions, workspaceActions: workspaces, markSessionRead }),
     }, SessionManager)
     return () => {
       disposeRegistration()
@@ -2547,7 +2536,7 @@ export function apply(ctx: ClientContext): void {
   // also hosts the Session log button). Order, left to right:
   //   对话管理 (-40 host) → 对话管理按钮 (-30) → 删除本对话 (-10) → Session log (0)
   ctx.slots.inject('conversation.session.header.utilities', () => {
-    const common = () => ({ api, sessions })
+    const common = () => ({ api, sessions, markSessionRead })
     const disposers = [
       ctx.slots.register({
         name: 'conversation.session.header.utilities',
@@ -2838,6 +2827,10 @@ function useDrawerState(): DrawerState {
 interface DrawerInjected {
   api: CompatApi
   sessions: ISessions
+  /** DSH 0.4 official status feed (running / pending / unread completion). */
+  useSessionStatus?: UseSessionStatus
+  /** DSH 0.4 reading mark for clearing the official green reminder. */
+  markSessionRead?: (sessionId: string, unread: boolean) => boolean
 }
 
 /** "对话管理" header button: open the drawer on the main list. */
@@ -2879,11 +2872,11 @@ function HeaderManageButton(_props: DrawerInjected): ReactElement {
  * (`session.list` / `workspace.list`) because session-scope slots do not
  * receive the `useSessions`/`useWorkspaces` hooks.
  */
-function SessionDrawerHost({ api, sessions }: DrawerInjected): ReactElement | null {
+function SessionDrawerHost({ api, sessions, markSessionRead, useSessionStatus }: DrawerInjected): ReactElement | null {
   const state = useDrawerState()
   if (!state.open) return null
   return createPortal(
-    createElement(SessionDrawer, { api, sessions }),
+    createElement(SessionDrawer, { api, sessions, markSessionRead, useSessionStatus }),
     document.body,
   )
 }
@@ -2904,7 +2897,7 @@ interface DrawerRow {
 }
 
 /** The right drawer: full session management (list, archived, trash). */
-function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
+function SessionDrawer({ api, sessions, markSessionRead, useSessionStatus }: DrawerInjected): ReactElement {
   const state = useDrawerState()
   const strings = useLocaleStrings()
   // One matchMedia listener for the drawer; every row reuses the verdict.
@@ -2926,6 +2919,8 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
   const [statsId, setStatsId] = useState<string | null>(null)
   const [stats, setStats] = useState<StatsState | null>(null)
   const unread = useUnread()
+  const statusHook: UseSessionStatus = useSessionStatus ?? (((selector) => selector(EMPTY_SESSION_STATUS)) as UseSessionStatus)
+  const sessionStatuses = statusHook((state) => state)
   // Search needle and the workspaces opened past the fold (null = never chose).
   const [query, setQuery] = useState('')
   const [expandedChoice, setExpandedChoice] = useState<ReadonlySet<string> | null>(() => loadExpanded())
@@ -3258,29 +3253,18 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
         createElement('div', { className: 'dsh-delete-session__row-title', title: row.title },
           createElement('span', { className: 'dsh-delete-session__row-title-text' }, row.title),
           (() => {
-            const dotStatus = rowStatusDot(row, unread.has(row.sessionId))
+            const dotStatus = rowStatusDot(row, unread.has(row.sessionId), sessionStatuses.get(row.sessionId as SessionId))
             return renderStatusDot(
               dotStatus,
               dotStatus !== null ? strings.read : strings.unread,
               () => {
                 if (dotStatus === 'amber' || dotStatus === 'green') {
-                  // Dismiss the OFFICIAL dot in place (no navigation): delete
-                  // the manager's private marker and refresh the shared list
-                  // store, so the sidebar dot disappears on both surfaces.
-                  try {
-                    const manager = (sessions as unknown as {
-                      manager?: {
-                        completedNotifications?: Set<string>
-                        pendingInteractions?: Map<string, unknown>
-                        notifier?: { markDirty(): void }
-                      }
-                    }).manager
-                    const changed = dotStatus === 'green'
-                      ? (manager?.completedNotifications?.delete(row.sessionId) ?? false)
-                      : (manager?.pendingInteractions?.delete(row.sessionId) ?? false)
-                    if (changed) manager?.notifier?.markDirty()
-                  } catch {
-                    // Best-effort; the next list refresh re-baselines.
+                  // Dismiss the OFFICIAL dot in place (no navigation). DSH 0.4
+                  // uses the shared reading mark; 0.2/0.3 drop the private marker.
+                  if (dotStatus === 'green' && markSessionRead?.(row.sessionId, false) === true) {
+                    // Reading mark sent through the official status service.
+                  } else {
+                    dismissLegacyOfficialDot(sessions, row.sessionId, dotStatus)
                   }
                   setUnread(row.sessionId, false)
                 } else {
